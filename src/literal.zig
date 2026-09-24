@@ -24,73 +24,254 @@ pub const LiteralInfo = struct {
 /// 2. Suffix literals (second best - search backwards or verify end)
 /// 3. Inner literals (still helps - quick reject lines without the literal)
 pub fn extractBestLiteral(pattern: []const u8) ?LiteralInfo {
-    // A literal from only one alternation branch is not required. The matcher
-    // has dedicated exact handling for flat literal/fixed-width alternatives;
-    // all other alternations conservatively skip this line-level prefilter.
-    var escaped = false;
-    var has_counted_repetition = false;
-    for (pattern) |byte| {
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (byte == '\\') {
-            escaped = true;
-        } else if (byte == '|') {
-            return null;
-        } else if (byte == '{') {
-            has_counted_repetition = true;
-        }
-    }
-
     // An exact repeated pure-literal group always starts at one occurrence of
     // that literal. This makes `(ab){2,}` as filterable as a normal prefix
     // while the regex engine still verifies the repetition count.
     if (extractCountedGroupLiteral(pattern)) |group| {
         return .{ .literal = group.literal, .position = .prefix, .min_offset = 0 };
     }
+    // Keep the dedicated whole-group contract: non-literal counted groups are
+    // left to the regex engine rather than partially optimizing their body.
+    if (pattern.len >= 4 and pattern[0] == '(' and pattern[pattern.len - 1] == '}') {
+        if (std.mem.lastIndexOfScalar(u8, pattern, ')')) |close| {
+            if (close + 1 < pattern.len and pattern[close + 1] == '{') return null;
+        }
+    }
 
-    // Try prefix first (most efficient)
-    if (extractLiteralPrefix(pattern)) |prefix| {
-        // For a separated `prefix.*suffix`, both literals are required. Prefer
-        // an equally selective suffix: it avoids verifying every occurrence
-        // of a common prefix when the suffix is absent, while retaining the
-        // prefix for patterns where its score is clearly stronger.
-        if (std.mem.indexOf(u8, pattern, ".*") != null) {
-            if (extractLiteralSuffix(pattern)) |suffix| {
-                if (scoreLiteral(suffix) >= scoreLiteral(prefix)) {
-                    return LiteralInfo{
-                        .literal = suffix,
-                        .position = .suffix,
-                        .min_offset = 0,
-                    };
-                }
+    var parser = RequiredParser{ .pattern = pattern };
+    const analysis = parser.parseExpression(0) orelse return null;
+    if (parser.pos != pattern.len) return null;
+
+    // Preserve the established separated-literal tie break. Both candidates
+    // are structurally required; the suffix tends to reject common prefixes
+    // earlier without changing correctness.
+    if (std.mem.indexOf(u8, pattern, ".*") != null) {
+        if (bestCandidate(analysis, .prefix, 2)) |prefix| {
+            if (bestCandidate(analysis, .suffix, 2)) |suffix| {
+                if (scoreLiteral(suffix.literal) >= scoreLiteral(prefix.literal)) return suffix;
             }
         }
-        return LiteralInfo{
-            .literal = prefix,
-            .position = .prefix,
-            .min_offset = 0,
-        };
     }
 
-    // Prefix extraction above explicitly excludes an optionally repeated last
-    // byte. More general counted forms need structural literal analysis before
-    // a suffix/inner substring can safely be called required.
-    if (has_counted_repetition) return null;
-
-    // Try suffix second
-    if (extractLiteralSuffix(pattern)) |suffix| {
-        return LiteralInfo{
-            .literal = suffix,
-            .position = .suffix,
-            .min_offset = 0,
-        };
+    // Retain the old prefix/suffix/inner preference for useful (2+ byte)
+    // literals. A one-byte literal is admitted only as a last resort; this is
+    // useful for shapes such as `(ab|a)*z` without weakening longer choices.
+    inline for (.{ LiteralInfo.Position.prefix, .suffix, .inner }) |position| {
+        if (bestCandidate(analysis, position, 2)) |candidate| return candidate;
     }
-
-    // Try inner literals
-    return extractBestInnerLiteral(pattern);
+    if (pattern.len > 1) {
+        inline for (.{ LiteralInfo.Position.prefix, .suffix, .inner }) |position| {
+            if (bestCandidate(analysis, position, 1)) |candidate| return candidate;
+        }
+    }
+    return null;
 }
+
+/// A second independently required literal for sampling-based dispatch. It is
+/// still a borrowed source slice, and never comes from just one alternative.
+pub fn extractAlternativeLiteral(pattern: []const u8, preferred: LiteralInfo) ?LiteralInfo {
+    var parser = RequiredParser{ .pattern = pattern };
+    const analysis = parser.parseExpression(0) orelse return null;
+    if (parser.pos != pattern.len) return null;
+    inline for (.{ LiteralInfo.Position.prefix, .suffix, .inner }) |position| {
+        if (bestCandidate(analysis, position, 1)) |candidate| {
+            if (!std.mem.eql(u8, candidate.literal, preferred.literal)) return candidate;
+        }
+    }
+    return null;
+}
+
+const max_required_candidates = 32;
+
+const RequiredCandidate = struct {
+    literal: []const u8,
+    prefix: bool,
+    suffix: bool,
+};
+
+const RequiredAnalysis = struct {
+    candidates: [max_required_candidates]RequiredCandidate = undefined,
+    len: usize = 0,
+    nullable: bool = true,
+    /// True only when every match of this node consumes zero bytes. Unlike
+    /// nullable, this is strong enough to preserve an adjacent edge literal.
+    empty_only: bool = true,
+};
+
+fn bestCandidate(analysis: RequiredAnalysis, position: LiteralInfo.Position, minimum_len: usize) ?LiteralInfo {
+    var best: ?[]const u8 = null;
+    var best_score: u32 = 0;
+    for (analysis.candidates[0..analysis.len]) |candidate| {
+        const matches_position = switch (position) {
+            .prefix => candidate.prefix,
+            .suffix => candidate.suffix,
+            .inner => !candidate.prefix and !candidate.suffix,
+        };
+        if (!matches_position or candidate.literal.len < minimum_len) continue;
+        const score = scoreLiteral(candidate.literal);
+        if (best == null or score > best_score) {
+            best = candidate.literal;
+            best_score = score;
+        }
+    }
+    return if (best) |literal| .{ .literal = literal, .position = position, .min_offset = 0 } else null;
+}
+
+/// A deliberately small structural parser. It understands grouping,
+/// alternation, classes, escapes and the standard quantifiers, but records only
+/// unescaped source slices. Alternatives contribute no candidates: a literal
+/// outside them can still be proved required, while a branch-local literal can
+/// never accidentally become a prefilter requirement.
+const RequiredParser = struct {
+    pattern: []const u8,
+    pos: usize = 0,
+
+    fn parseExpression(self: *RequiredParser, depth: usize) ?RequiredAnalysis {
+        if (depth > 16) return null;
+        var result = self.parseSequence(depth) orelse return null;
+        var alternated = false;
+        var nullable = result.nullable;
+        var empty_only = result.empty_only;
+        while (self.pos < self.pattern.len and self.pattern[self.pos] == '|') {
+            alternated = true;
+            self.pos += 1;
+            const branch = self.parseSequence(depth) orelse return null;
+            nullable = nullable or branch.nullable;
+            empty_only = empty_only and branch.empty_only;
+        }
+        if (alternated) {
+            result.len = 0;
+            result.nullable = nullable;
+            result.empty_only = empty_only;
+        }
+        return result;
+    }
+
+    fn parseSequence(self: *RequiredParser, depth: usize) ?RequiredAnalysis {
+        var result = RequiredAnalysis{};
+        while (self.pos < self.pattern.len and self.pattern[self.pos] != ')' and self.pattern[self.pos] != '|') {
+            var atom = self.parseAtom(depth) orelse return null;
+            const minimum = self.parseQuantifier() orelse return null;
+            if (minimum == 0) {
+                atom.len = 0;
+                atom.nullable = true;
+            }
+
+            const old_len = result.len;
+            var merged_tail = false;
+            for (atom.candidates[0..atom.len]) |candidate_value| {
+                var candidate = candidate_value;
+                candidate.prefix = candidate.prefix and result.empty_only;
+                if (result.len > 0) {
+                    const previous = &result.candidates[result.len - 1];
+                    if (previous.suffix and candidate_value.prefix and
+                        @intFromPtr(previous.literal.ptr) + previous.literal.len == @intFromPtr(candidate.literal.ptr))
+                    {
+                        previous.literal = self.pattern[@intFromPtr(previous.literal.ptr) - @intFromPtr(self.pattern.ptr) ..][0 .. previous.literal.len + candidate.literal.len];
+                        previous.suffix = candidate.suffix;
+                        merged_tail = true;
+                        continue;
+                    }
+                }
+                if (result.len >= max_required_candidates) return null;
+                result.candidates[result.len] = candidate;
+                result.len += 1;
+            }
+            if (!atom.empty_only) {
+                const invalidate_end = old_len - @intFromBool(merged_tail);
+                for (result.candidates[0..invalidate_end]) |*candidate| candidate.suffix = false;
+            }
+            result.nullable = result.nullable and atom.nullable;
+            result.empty_only = result.empty_only and atom.empty_only;
+        }
+        return result;
+    }
+
+    fn parseAtom(self: *RequiredParser, depth: usize) ?RequiredAnalysis {
+        if (self.pos >= self.pattern.len) return null;
+        const start = self.pos;
+        const byte = self.pattern[self.pos];
+        var result = RequiredAnalysis{ .nullable = false, .empty_only = false };
+        switch (byte) {
+            '(' => {
+                self.pos += 1;
+                result = self.parseExpression(depth + 1) orelse return null;
+                if (self.pos >= self.pattern.len or self.pattern[self.pos] != ')') return null;
+                self.pos += 1;
+            },
+            '[' => {
+                self.pos += 1;
+                if (self.pos < self.pattern.len and self.pattern[self.pos] == '^') self.pos += 1;
+                if (self.pos < self.pattern.len and self.pattern[self.pos] == ']') self.pos += 1;
+                var escaped = false;
+                while (self.pos < self.pattern.len) : (self.pos += 1) {
+                    const current = self.pattern[self.pos];
+                    if (!escaped and current == ']') {
+                        self.pos += 1;
+                        break;
+                    }
+                    if (!escaped and current == '\\') escaped = true else escaped = false;
+                } else return null;
+            },
+            '\\' => {
+                if (self.pos + 1 >= self.pattern.len) return null;
+                self.pos += 2;
+                // Assertions consume nothing; all other supported escapes are
+                // conservatively treated as one required atom.
+                if (self.pattern[start + 1] == 'b' or self.pattern[start + 1] == 'B') result.nullable = true;
+                if (result.nullable) result.empty_only = true;
+            },
+            '^', '$' => {
+                self.pos += 1;
+                result.nullable = true;
+                result.empty_only = true;
+            },
+            '.',
+            => self.pos += 1,
+            '*', '+', '?', '{', '}', ']' => return null,
+            else => {
+                const len = std.unicode.utf8ByteSequenceLength(byte) catch return null;
+                if (self.pos + len > self.pattern.len) return null;
+                _ = std.unicode.utf8Decode(self.pattern[self.pos..][0..len]) catch return null;
+                self.pos += len;
+                result.candidates[0] = .{ .literal = self.pattern[start..self.pos], .prefix = true, .suffix = true };
+                result.len = 1;
+            },
+        }
+        return result;
+    }
+
+    fn parseQuantifier(self: *RequiredParser) ?usize {
+        if (self.pos >= self.pattern.len) return 1;
+        switch (self.pattern[self.pos]) {
+            '*', '?' => {
+                self.pos += 1;
+                return 0;
+            },
+            '+' => {
+                self.pos += 1;
+                return 1;
+            },
+            '{' => {
+                self.pos += 1;
+                if (self.pos >= self.pattern.len or !std.ascii.isDigit(self.pattern[self.pos])) return null;
+                var minimum: usize = 0;
+                while (self.pos < self.pattern.len and std.ascii.isDigit(self.pattern[self.pos])) : (self.pos += 1) {
+                    minimum = std.math.mul(usize, minimum, 10) catch return null;
+                    minimum = std.math.add(usize, minimum, self.pattern[self.pos] - '0') catch return null;
+                }
+                if (self.pos < self.pattern.len and self.pattern[self.pos] == ',') {
+                    self.pos += 1;
+                    while (self.pos < self.pattern.len and std.ascii.isDigit(self.pattern[self.pos])) : (self.pos += 1) {}
+                }
+                if (self.pos >= self.pattern.len or self.pattern[self.pos] != '}') return null;
+                self.pos += 1;
+                return minimum;
+            },
+            else => return 1,
+        }
+    }
+};
 
 pub const CountedGroupLiteral = struct {
     literal: []const u8,
@@ -605,6 +786,52 @@ test "suffix with quantifier prefix" {
     try std.testing.expect(info != null);
     try std.testing.expectEqualStrings("CONFIG", info.?.literal);
     try std.testing.expectEqual(LiteralInfo.Position.suffix, info.?.position);
+}
+
+test "structural extraction keeps literals outside alternatives" {
+    const repeated = extractBestLiteral("(ab|a)*z").?;
+    try std.testing.expectEqualStrings("z", repeated.literal);
+    try std.testing.expectEqual(LiteralInfo.Position.suffix, repeated.position);
+
+    const suffix = extractBestLiteral("(foo|bar)baz").?;
+    try std.testing.expectEqualStrings("baz", suffix.literal);
+    try std.testing.expectEqual(LiteralInfo.Position.suffix, suffix.position);
+
+    const nested = extractBestLiteral("((foo|bar)|quux)TAIL").?;
+    try std.testing.expectEqualStrings("TAIL", nested.literal);
+    try std.testing.expectEqual(LiteralInfo.Position.suffix, nested.position);
+}
+
+test "structural extraction never chooses one alternative or optional group" {
+    try std.testing.expect(extractBestLiteral("foo|bar") == null);
+    try std.testing.expect(extractBestLiteral("(foo|bar)?") == null);
+
+    const info = extractBestLiteral("(OPTIONAL)?required").?;
+    try std.testing.expectEqualStrings("required", info.literal);
+    try std.testing.expectEqual(LiteralInfo.Position.suffix, info.position);
+}
+
+test "structural extraction respects escapes and classes" {
+    const escaped = extractBestLiteral("(foo\\|bar)*SAFE").?;
+    try std.testing.expectEqualStrings("SAFE", escaped.literal);
+    const class_content = extractBestLiteral("[a|()\\]]*DONE").?;
+    try std.testing.expectEqualStrings("DONE", class_content.literal);
+}
+
+test "structural extraction distinguishes zero and positive counted repeats" {
+    const zero = extractBestLiteral("(maybe){0,3}MUST").?;
+    try std.testing.expectEqualStrings("MUST", zero.literal);
+    try std.testing.expectEqual(LiteralInfo.Position.suffix, zero.position);
+
+    const positive = extractBestLiteral("(must){1,3}").?;
+    try std.testing.expectEqualStrings("must", positive.literal);
+    try std.testing.expectEqual(LiteralInfo.Position.prefix, positive.position);
+}
+
+test "structural extraction preserves Unicode source bytes" {
+    const info = extractBestLiteral("(猫|犬)*終端").?;
+    try std.testing.expectEqualStrings("終端", info.literal);
+    try std.testing.expectEqual(LiteralInfo.Position.suffix, info.position);
 }
 
 // =============================================================================

@@ -14,6 +14,7 @@
 //! - Search: O(input_length + number_of_matches)
 
 const std = @import("std");
+const simd = @import("simd.zig");
 
 /// Maximum alphabet size (full byte range)
 const ALPHABET_SIZE: usize = 256;
@@ -83,6 +84,103 @@ pub const AhoCorasick = struct {
     patterns: []const []const u8,
     pattern_lengths: []u32,
     max_pattern_len: usize,
+    common_first: ?u8,
+    pair_filter: ?*PairFilter = null,
+
+    // Necessary byte ranges at two fixed offsets. Like a packed literal
+    // prefilter, this only proposes starts; the AC automaton verifies them.
+    // Ranges deliberately permit false positives, but never omit a pattern.
+    const PairFilter = struct {
+        offsets: [2]usize,
+        low: [2]u8,
+        high: [2]u8,
+        buckets: ?struct {
+            third_offset: usize,
+            wide: bool,
+            low: [6]simd.Vec,
+            high: [6]simd.Vec,
+        } = null,
+
+        fn compile(patterns: []const []const u8) ?PairFilter {
+            if (patterns.len == 0) return null;
+            var len: usize = 8;
+            for (patterns) |pattern| len = @min(len, pattern.len);
+            if (len < 2) return null;
+            var lows = [_]u8{255} ** 8;
+            var highs = [_]u8{0} ** 8;
+            for (patterns) |pattern| for (0..len) |i| {
+                lows[i] = @min(lows[i], pattern[i]);
+                highs[i] = @max(highs[i], pattern[i]);
+            };
+            var a: usize = 0;
+            for (1..len) |i| if (highs[i] - lows[i] < highs[a] - lows[a]) {
+                a = i;
+            };
+            var b: usize = if (a == 0) 1 else 0;
+            for (0..len) |i| {
+                if (i == a) continue;
+                const width = highs[i] - lows[i];
+                const best_width = highs[b] - lows[b];
+                // Equal-width repeated bytes carry less independent evidence
+                // than a different byte range (e.g. prefer ab over aa).
+                if (width < best_width or (width == best_width and
+                    lows[b] == lows[a] and highs[b] == highs[a] and
+                    (lows[i] != lows[a] or highs[i] != highs[a]))) b = i;
+            }
+            const area = (@as(usize, highs[a]) - lows[a] + 1) * (@as(usize, highs[b]) - lows[b] + 1);
+            if (area > 4096) return null;
+            var result = PairFilter{ .offsets = .{ a, b }, .low = .{ lows[a], lows[b] }, .high = .{ highs[a], highs[b] } };
+            // Wide independent ranges lose pattern correlation. Three Teddy
+            // fingerprints retain it in eight buckets, or two banks of eight
+            // above 32 patterns. AC still verifies candidates in source order.
+            if (simd.packed_shuffle_available and len >= 3 and area > 64 and patterns.len <= 64) {
+                var third: usize = 0;
+                while (third == a or third == b) third += 1;
+                const wide = patterns.len > 32;
+                var low = [_][simd.VECTOR_WIDTH]u8{[_]u8{0} ** simd.VECTOR_WIDTH} ** 6;
+                var high = low;
+                for (patterns, 0..) |pattern, i| {
+                    const bit = @as(u8, 1) << @as(u3, @intCast(i % 8));
+                    const bank: usize = if (wide) (i / 8 % 2) * 3 else 0;
+                    for ([_]usize{ a, b, third }, 0..) |offset, k| {
+                        simd.addTeddyByte(&low[bank + k], &high[bank + k], pattern[offset], bit);
+                    }
+                }
+                result.buckets = .{ .third_offset = third, .wide = wide, .low = .{ low[0], low[1], low[2], low[3], low[4], low[5] }, .high = .{ high[0], high[1], high[2], high[3], high[4], high[5] } };
+            }
+            return result;
+        }
+
+        fn next(self: *const PairFilter, input: []const u8, start: usize) ?usize {
+            const lookahead = @max(@max(self.offsets[0], self.offsets[1]), if (self.buckets) |buckets| buckets.third_offset else 0);
+            var pos = start;
+            while (pos + lookahead + simd.VECTOR_WIDTH <= input.len) : (pos += simd.VECTOR_WIDTH) {
+                const a: simd.Vec = input[pos + self.offsets[0] ..][0..simd.VECTOR_WIDTH].*;
+                const b: simd.Vec = input[pos + self.offsets[1] ..][0..simd.VECTOR_WIDTH].*;
+                const candidates = if (self.buckets) |*buckets| blk: {
+                    const c: simd.Vec = input[pos + buckets.third_offset ..][0..simd.VECTOR_WIDTH].*;
+                    var members = simd.teddyByteMask(buckets.low[0], buckets.high[0], a) &
+                        simd.teddyByteMask(buckets.low[1], buckets.high[1], b) &
+                        simd.teddyByteMask(buckets.low[2], buckets.high[2], c);
+                    if (buckets.wide) members |= simd.teddyByteMask(buckets.low[3], buckets.high[3], a) &
+                        simd.teddyByteMask(buckets.low[4], buckets.high[4], b) &
+                        simd.teddyByteMask(buckets.low[5], buckets.high[5], c);
+                    break :blk members != @as(simd.Vec, @splat(0));
+                } else (a >= @as(simd.Vec, @splat(self.low[0]))) &
+                    (a <= @as(simd.Vec, @splat(self.high[0]))) &
+                    (b >= @as(simd.Vec, @splat(self.low[1]))) &
+                    (b <= @as(simd.Vec, @splat(self.high[1])));
+                const mask: std.meta.Int(.unsigned, simd.VECTOR_WIDTH) = @bitCast(candidates);
+                if (mask != 0) return pos + @ctz(mask);
+            }
+            while (pos + lookahead < input.len) : (pos += 1) {
+                const a = input[pos + self.offsets[0]];
+                const b = input[pos + self.offsets[1]];
+                if (a >= self.low[0] and a <= self.high[0] and b >= self.low[1] and b <= self.high[1]) return pos;
+            }
+            return null;
+        }
+    };
 
     pub fn compile(allocator: std.mem.Allocator, patterns: []const []const u8) !AhoCorasick {
         var ac = AhoCorasick{
@@ -91,11 +189,15 @@ pub const AhoCorasick = struct {
             .patterns = patterns,
             .pattern_lengths = try allocator.alloc(u32, patterns.len),
             .max_pattern_len = 0,
+            .common_first = if (patterns.len > 0 and patterns[0].len > 0) patterns[0][0] else null,
         };
         errdefer ac.deinit();
 
         // Store pattern lengths and find max
         for (patterns, 0..) |p, i| {
+            if (p.len == 0 or (ac.common_first != null and p[0] != ac.common_first.?)) {
+                ac.common_first = null;
+            }
             ac.pattern_lengths[i] = @intCast(p.len);
             ac.max_pattern_len = @max(ac.max_pattern_len, p.len);
         }
@@ -112,6 +214,15 @@ pub const AhoCorasick = struct {
 
         // Phase 2: Build failure links (BFS from root)
         try ac.buildFailureLinks();
+
+        // Keep optional SIMD tables out of every Matcher (including ordinary
+        // literals). Only AC sets that use this filter own the allocation.
+        if (ac.common_first == null) {
+            if (PairFilter.compile(patterns)) |filter| {
+                ac.pair_filter = try allocator.create(PairFilter);
+                ac.pair_filter.?.* = filter;
+            }
+        }
 
         return ac;
     }
@@ -179,6 +290,20 @@ pub const AhoCorasick = struct {
                 }
             }
         }
+
+        // Complete the already-dense table in BFS order. Failure targets have
+        // smaller depth, so their rows are complete before their descendants.
+        // This spends no extra table memory and removes failure chasing from
+        // every input byte, as in a DFA representation of Aho-Corasick.
+        for (&self.states.items[0].goto) |*next| if (next.* == NO_TRANSITION) {
+            next.* = 0;
+        };
+        for (queue.items) |state| {
+            const failure = self.states.items[state].failure;
+            for (&self.states.items[state].goto, 0..) |*next, byte| {
+                if (next.* == NO_TRANSITION) next.* = self.states.items[failure].goto[byte];
+            }
+        }
     }
 
     pub fn deinit(self: *AhoCorasick) void {
@@ -187,6 +312,7 @@ pub const AhoCorasick = struct {
         }
         self.states.deinit(self.allocator);
         self.allocator.free(self.pattern_lengths);
+        if (self.pair_filter) |filter| self.allocator.destroy(filter);
     }
 
     /// Find the first match in the haystack
@@ -199,29 +325,57 @@ pub const AhoCorasick = struct {
         if (start >= haystack.len) return null;
 
         var state: u32 = 0;
+        var best: ?Match = null;
+        var pos = start;
+        var prefilter_enabled = self.common_first != null or self.pair_filter != null;
+        var prefilter_candidates: usize = 0;
+        var prefilter_skipped: usize = 0;
 
-        for (haystack[start..], start..) |c, pos| {
-            // Follow failure links until we find a transition or reach root
-            while (self.states.items[state].getTransition(c) == null and state != 0) {
-                state = self.states.items[state].failure;
+        while (pos < haystack.len) : (pos += 1) {
+            // Once no partial prefix remains, a later candidate cannot beat
+            // the saved leftmost match. In particular, do not SIMD-scan the
+            // rest of a huge file after an early short match.
+            if (state == 0 and best != null) return best;
+            // No pattern can begin before the next shared first byte. Disable
+            // this root-only prefilter when an initial sample is too dense.
+            if (state == 0 and prefilter_enabled and haystack.len - pos >= 32) {
+                const relative = if (self.common_first) |first|
+                    simd.findByteValue(haystack[pos..], first) orelse return best
+                else
+                    (self.pair_filter.?.next(haystack, pos) orelse return best) - pos;
+                pos += relative;
+                prefilter_candidates += 1;
+                prefilter_skipped += relative;
+                if (prefilter_candidates == 8 and prefilter_skipped < 16) prefilter_enabled = false;
             }
-            state = self.states.items[state].getTransition(c) orelse 0;
+            const c = haystack[pos];
+            state = self.states.items[state].goto[c];
 
             // Check for matches at this state
             const outputs = self.states.items[state].outputs.items;
-            if (outputs.len > 0) {
-                // Return the first matching pattern
-                const pattern_idx = outputs[0];
+            for (outputs) |pattern_idx| {
                 const pattern_len = self.pattern_lengths[pattern_idx];
-                return Match{
+                const candidate = Match{
                     .start = pos + 1 - pattern_len,
                     .end = pos + 1,
                     .pattern_idx = pattern_idx,
                 };
+                if (best == null or candidate.start < best.?.start or
+                    (candidate.start == best.?.start and candidate.pattern_idx < best.?.pattern_idx))
+                {
+                    best = candidate;
+                }
+            }
+
+            // All alternatives beginning at or before this start have now had
+            // enough bytes to finish, including a later-ending source-priority
+            // alternative at the same offset.
+            if (best) |match| {
+                if (pos + 1 >= match.start + self.max_pattern_len) return match;
             }
         }
 
-        return null;
+        return best;
     }
 
     /// Get the maximum pattern length (useful for buffer overlap handling)
@@ -616,4 +770,89 @@ test "AhoCorasick no false positives on partial matches" {
 
     // But "abcd" should match
     try std.testing.expect(ac.findFirst("abcd") != null);
+}
+
+test "AhoCorasick returns leftmost then source-priority match" {
+    const allocator = std.testing.allocator;
+    const patterns = &[_][]const u8{ "abcdef", "b", "x0", "x1", "x2", "x3", "x4", "x5", "x6" };
+    var ac = try AhoCorasick.compile(allocator, patterns);
+    defer ac.deinit();
+
+    try std.testing.expectEqual(Match{ .start = 0, .end = 6, .pattern_idx = 0 }, ac.findFirst("abcdef").?);
+}
+
+test "AhoCorasick same-start alternatives use source order, not length" {
+    const allocator = std.testing.allocator;
+    const patterns = &[_][]const u8{ "ab", "abcdef", "a", "x0", "x1", "x2", "x3", "x4", "x5" };
+    var ac = try AhoCorasick.compile(allocator, patterns);
+    defer ac.deinit();
+
+    try std.testing.expectEqual(Match{ .start = 1, .end = 3, .pattern_idx = 0 }, ac.findFirst("zabcdef").?);
+}
+
+test "AhoCorasick resume offset preserves leftmost semantics" {
+    const allocator = std.testing.allocator;
+    const patterns = &[_][]const u8{ "abcdef", "b", "x0", "x1", "x2", "x3", "x4", "x5", "x6" };
+    var ac = try AhoCorasick.compile(allocator, patterns);
+    defer ac.deinit();
+
+    try std.testing.expectEqual(Match{ .start = 3, .end = 9, .pattern_idx = 0 }, ac.findFirstFrom("abzabcdef", 2).?);
+    try std.testing.expectEqual(Match{ .start = 4, .end = 5, .pattern_idx = 1 }, ac.findFirstFrom("abzabcdef", 4).?);
+}
+
+test "AhoCorasick shared-prefix prefilter handles absent and dense candidates" {
+    const allocator = std.testing.allocator;
+    const patterns = &[_][]const u8{ "alpha", "alpine", "algebra", "alias", "align", "alive", "allow", "alloy", "alone" };
+    var ac = try AhoCorasick.compile(allocator, patterns);
+    defer ac.deinit();
+
+    try std.testing.expect(ac.findFirst("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz") == null);
+    const dense = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaalpha";
+    try std.testing.expectEqual(Match{ .start = dense.len - 5, .end = dense.len, .pattern_idx = 0 }, ac.findFirst(dense).?);
+}
+
+test "pair prefilter agrees with naive ordered search across tails and dense candidates" {
+    var rng = std.Random.DefaultPrng.init(81923);
+    const random = rng.random();
+    for (0..24) |round| {
+        const alphabet: u8 = if (round % 3 == 0) 6 else 26;
+        const minimum: usize = if (round % 3 == 0) 2 else 3;
+        var storage: [65][12]u8 = undefined;
+        var pattern_storage: [65][]const u8 = undefined;
+        const patterns = pattern_storage[0..([_]usize{ 16, 32, 33, 64, 65 })[round % 5]];
+        for (storage[0..patterns.len], patterns) |*bytes, *pattern| {
+            random.bytes(bytes);
+            for (bytes) |*byte| byte.* = 'a' + byte.* % alphabet;
+            pattern.* = bytes[0 .. minimum + random.uintLessThan(usize, 13 - minimum)];
+        }
+        var ac = try AhoCorasick.compile(std.testing.allocator, patterns);
+        defer ac.deinit();
+        try std.testing.expect(ac.pair_filter != null);
+        if (simd.packed_shuffle_available and minimum == 3 and patterns.len <= 64) {
+            try std.testing.expect(ac.pair_filter.?.buckets != null);
+            try std.testing.expectEqual(patterns.len > 32, ac.pair_filter.?.buckets.?.wide);
+        }
+        if (patterns.len > 64) try std.testing.expect(ac.pair_filter.?.buckets == null);
+        var input: [256]u8 = undefined;
+        random.bytes(&input);
+        if (round % 2 == 0) for (&input) |*byte| {
+            byte.* = 'a' + byte.* % alphabet;
+        };
+        for ([_]usize{ 31, 64, 127, 240 }) |offset| {
+            const pattern = patterns[random.uintLessThan(usize, patterns.len)];
+            @memcpy(input[offset..][0..pattern.len], pattern);
+        }
+        for (0..input.len) |start| {
+            var expected: ?Match = null;
+            outer: for (start..input.len) |pos| {
+                for (patterns, 0..) |pattern, i| {
+                    if (std.mem.startsWith(u8, input[pos..], pattern)) {
+                        expected = .{ .start = pos, .end = pos + pattern.len, .pattern_idx = i };
+                        break :outer;
+                    }
+                }
+            }
+            try std.testing.expectEqualDeep(expected, ac.findFirstFrom(&input, start));
+        }
+    }
 }

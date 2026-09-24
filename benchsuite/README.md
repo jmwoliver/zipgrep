@@ -121,3 +121,80 @@ Corpora are downloaded to `~/.cache/zipgrep-bench/` by default.
 - `curl` - for downloading corpora
 - `git` - for cloning Linux kernel
 - `rg` - `brew install ripgrep`
+
+## Correctness-gated investigation harness
+
+`investigate.py` is a separate, deterministic Python 3.9+ harness. It generates
+32/256 MiB logs, Unicode and adversarial data, long lines, buffer-boundary cases,
+binary/invalid-UTF-8 fixtures, and a 4,096-file ignored/nested tree. It exercises
+literal and regex search, alternation sizes, case folding, words, count, quiet,
+list, numbered/colored output, file-backed stdin, pipes, and 1/2/4/8 threads.
+The `gap-` cases add unrelated 16/32/64-pattern sets, one-byte alternatives,
+dense false candidates, Unicode folding on ASCII and multilingual inputs, and
+anchor/whole-word controls. An optional real source tree supplements the synthetic inputs.
+
+```bash
+zig build -Doptimize=ReleaseFast -Dcpu=native
+# Build a recent ripgrep checkout separately, using its locked dependencies:
+# RUSTFLAGS='-C target-cpu=native' cargo build --locked --profile release-lto --features pcre2
+mkdir -p /tmp/grep-results
+python3 benchsuite/investigate.py \
+  --rg /path/to/ripgrep/target/release-lto/rg \
+  --source /path/to/source/tree --runs 9 \
+  --output /tmp/grep-results/baseline.json
+```
+
+Before timing, the harness compares exit status and output (sorted records for
+recursive output, exact bytes otherwise). That first execution also warms the
+input. It randomizes tool order within each repetition, sends timed output to
+`/dev/null`, and saves every sample, command, executable hash and fixture hash.
+Mismatches, errors and known capability differences are not timed. It is a
+warm-cache, compile-inclusive process benchmark, not a disk-throughput test or
+an exhaustive compatibility suite. Pipe cases include a `cat` producer; the
+reported interval measures consumer startup and completion after producer launch.
+Synthetic log blocks repeat; use real corpora before generalizing their results.
+
+Use `--source-no-ignore` to compare identical file scope in an unpacked archive
+without `.git`: the tools' default ignore policies differ. Use `--filter` with
+comma-separated case-name substrings to select workloads. The default corpus
+directory is `/tmp/zipgrep-corpus`; `--root` selects a separate corpus directory.
+
+For paired prototype comparisons, pass the unchanged zipgrep executable as
+`--rg /path/to/baseline-zg --reference-zg`, and the prototype as `--zg`. In those
+JSON files, the `rg` column means the baseline zipgrep, **not ripgrep**; consult
+the saved executable paths. Require unit/integration tests as well as corpus
+parity before considering an experimental optimization correct.
+
+`resources.py` separately records five raw GNU `time` samples per workload,
+including CPU time, peak RSS, faults and context switches. Its third executable
+can be an experimental build with mmap page reclamation disabled, or use
+`--baseline /path/to/old-zg` instead of `--noreclaim` for before/after measurements:
+
+```bash
+python3 benchsuite/resources.py --zg /path/to/zg --rg /path/to/rg \
+  --noreclaim /path/to/experimental-zg \
+  --output /tmp/grep-results/resources.json
+```
+
+RSS is not total system memory: file-backed pages can remain in the kernel page
+cache after a process releases its mapping. For CPU profiles use software
+`perf record -e cpu-clock`; for syscall counts use `strace -f -c`. Run profiling
+separately from timing. Valgrind may require an `x86_64_v3`/`x86-64-v3` build when
+the native compiler emits AVX-512. Zig's page/SMP allocators bypass malloc, so
+use Massif's `--pages-as-heap=yes` rather than interpreting malloc-only results
+as zero allocations. Page-allocation profiles and malloc-heap profiles are not
+directly comparable byte totals.
+
+For seeded semantic regression checks, including exact highlighted spans,
+assertions, optional Unicode atoms, case folding, and malformed UTF-8:
+
+```bash
+python3 tests/regex_differential.py --zg ./zig-out/bin/zg \
+  --rg /path/to/rg --output /tmp/grep-results/differential.json
+```
+
+By default every mismatch fails. Optional `--baseline /path/to/old-zg` classifies
+identical old mismatches as pre-existing, still records them, and fails on new
+mismatches. This is additional coverage, not a replacement for the Zig unit and
+integration tests. The JSON records the comparison count and every mismatch;
+use the default strict mode when validating an optimization.

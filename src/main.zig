@@ -294,7 +294,9 @@ fn run(allocator: std.mem.Allocator, config: Config) !bool {
     const stdout = std.Io.File.stdout();
 
     // Create the pattern matcher
-    var pattern_matcher = try matcher.Matcher.init(allocator, config.pattern, config.ignore_case, config.word_boundary);
+    // Quiet searches often stop at the first line: retain the cheap Unicode
+    // alternation fallback rather than compiling an additional count/end DFA.
+    var pattern_matcher = try matcher.Matcher.initWithOptions(allocator, config.pattern, config.ignore_case, config.word_boundary, .{ .unicode_alternation_dfa = !config.quiet });
     defer pattern_matcher.deinit();
 
     // Create gitignore matcher if needed

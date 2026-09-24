@@ -423,7 +423,8 @@ fn pickSampledRarePairIgnoreCase(haystack: []const u8, needle: []const u8) Sampl
 }
 
 /// Two-byte SIMD substring search using a selected rare-byte pair.
-fn findSubstringTwoByteWithPair(haystack: []const u8, needle: []const u8, pair: RarePair) ?usize {
+/// Keep hot-loop placement stable when unrelated matcher code grows.
+fn findSubstringTwoByteWithPair(haystack: []const u8, needle: []const u8, pair: RarePair) align(64) ?usize {
     // Preconditions: needle.len >= 2, needle.len <= haystack.len
     const first_vec: Vec = @splat(pair.first);
     const second_vec: Vec = @splat(pair.second);
@@ -1268,7 +1269,10 @@ pub fn prepareSmallLiteralPlan(patterns: []const []const u8, ignore_case: bool) 
     return plan;
 }
 
-fn addTeddyByte(low: *[VECTOR_WIDTH]u8, high: *[VECTOR_WIDTH]u8, byte: u8, pattern_bit: u8) void {
+pub const packed_shuffle_available = builtin.cpu.arch == .x86_64 and
+    std.Target.x86.featureSetHas(builtin.cpu.features, .ssse3);
+
+pub fn addTeddyByte(low: *[VECTOR_WIDTH]u8, high: *[VECTOR_WIDTH]u8, byte: u8, pattern_bit: u8) void {
     var lane: usize = byte & 0x0f;
     while (lane < VECTOR_WIDTH) : (lane += 16) low[lane] |= pattern_bit;
     lane = byte >> 4;
@@ -1300,6 +1304,13 @@ inline fn highNibbles(bytes: Vec, low_nibble: Vec) Vec {
     const words: WordVec = @bitCast(bytes);
     const shifted: WordVec = words >> @as(WordVec, @splat(4));
     return @as(Vec, @bitCast(shifted)) & low_nibble;
+}
+
+/// A lane contains the candidate bucket bits for its byte. Multiple patterns
+/// may share a bucket; callers must verify candidates with the full matcher.
+pub inline fn teddyByteMask(low: Vec, high: Vec, bytes: Vec) Vec {
+    const mask: Vec = @splat(0x0f);
+    return shuffleTeddy(low, bytes & mask) & shuffleTeddy(high, highNibbles(bytes, mask));
 }
 
 fn teddyPatternEqual(
@@ -1782,9 +1793,9 @@ pub const AsciiWordDotScan = struct {
 };
 
 inline fn asciiWordLanes(chunk: Vec) BoolVec {
-    return ((chunk >= @as(Vec, @splat('0'))) & (chunk <= @as(Vec, @splat('9')))) |
-        ((chunk >= @as(Vec, @splat('A'))) & (chunk <= @as(Vec, @splat('Z')))) |
-        ((chunk >= @as(Vec, @splat('a'))) & (chunk <= @as(Vec, @splat('z')))) |
+    const folded = chunk | @as(Vec, @splat(0x20));
+    return ((chunk -% @as(Vec, @splat('0'))) <= @as(Vec, @splat(9))) |
+        ((folded -% @as(Vec, @splat('a'))) <= @as(Vec, @splat(25))) |
         (chunk == @as(Vec, @splat('_')));
 }
 
@@ -2221,4 +2232,15 @@ test "special ASCII fold detection handles vector boundaries and class selection
     try std.testing.expect(containsSpecialFold(&data, true, true));
     try std.testing.expect(!containsSpecialFold("plain UTF-8 αβγ", true, true));
     try std.testing.expect(!containsSpecialFold("\x84\xaa and \xc5x\xbf", true, true));
+}
+
+test "word lane classification agrees with ASCII predicate for every byte" {
+    for (0..256 / VECTOR_WIDTH) |block| {
+        var bytes: [VECTOR_WIDTH]u8 = undefined;
+        for (&bytes, 0..) |*byte, lane| byte.* = @intCast(block * VECTOR_WIDTH + lane);
+        const actual: [VECTOR_WIDTH]bool = asciiWordLanes(bytes);
+        for (bytes, actual) |byte, is_word| {
+            try std.testing.expectEqual(std.ascii.isAlphanumeric(byte) or byte == '_', is_word);
+        }
+    }
 }

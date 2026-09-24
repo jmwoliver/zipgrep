@@ -171,8 +171,10 @@ zipgrep selects a practical SIMD width for each target:
 Pure-literal alternations such as `ERR_SYS|PME_TURN_OFF|LINK_REQ_RST|CFG_BME_EVT` bypass the regex VM. Small sets use packed SIMD fingerprints (including Teddy-style filters); larger sets use Aho-Corasick:
 
 - **O(n) search**: Single pass through input regardless of number of patterns
-- **Dense transition tables**: O(1) byte lookup using 256-entry arrays per state
+- **Dense transition tables**: Failure transitions are completed at construction, giving one table lookup per byte without runtime failure-link traversal
 - **Automatic detection**: Pure-literal alternation patterns are routed to AC automaton
+- **Leftmost-first matches**: Overlapping alternatives preserve source order at the same start
+- **Selective skipping**: Shared first bytes, two-position byte ranges, or bucketed Teddy fingerprints skip impossible starts; dense candidates disable filtering and retain AC verification
 
 ### Literal Extraction & Scoring
 
@@ -186,9 +188,11 @@ switch (info.position) {
 }
 ```
 
-The scoring system selects the most selective literal:
+Structural analysis respects groups, alternatives, and optional repetitions, so a required suffix such as `z` in `(ab|a)*z` can be filtered without assuming that either branch is mandatory. Static scoring supplies an initial choice:
 - Longer literals score higher (better filtering)
 - Rare characters (`_`, `Q`, `X`, `Z`, digits) score higher than common letters (`e`, `t`, `a`, ` `)
+
+Existence/count searches sample competing required literals per buffer. Sparse candidates retain SIMD filtering; dense count searches can use the DFA directly. Full-span output still uses ordered matching to preserve greedy and source-order semantics.
 
 ### Buffer-First Search
 
@@ -204,7 +208,8 @@ Instead of processing files line-by-line, zipgrep searches the entire buffer for
 zipgrep implements a Thompson NFA-based regex engine with:
 - **Bitset state tracking**: No allocations during matching (256-state bitset)
 - **Ordered Pike execution**: Preserves leftmost-first alternation and greedy quantifier semantics
-- **Bounded DFA execution**: Accelerates compatible line and count searches without unbounded state growth
+- **Bounded DFA execution**: Accelerates compatible line and count searches, including beginning/end-of-line assertions, without unbounded state growth
+- **Bounded UTF-8 byte automata**: Explicit Unicode literals (including simple case-fold equivalents), small positive classes, and accompanying wildcards can avoid scalar-NFA execution; large or folded classes retain the scalar fallback
 - **Literal pre-filtering**: SIMD finds candidates before NFA evaluation
 - **Greedy pattern optimization**: For `.*SUFFIX` patterns, reduces O(n²) to O(n)
 
@@ -231,7 +236,7 @@ zipgrep uses parallel directory traversal with work stealing:
 
 Warm-cache medians below compare a `ReleaseFast` build with ripgrep 15.2.0 invoked using `--no-config`. They were measured on an 8-vCPU Intel Xeon Linux orb in August 2026. Results are workload- and hardware-dependent; they are evidence for these corpora, not a claim that any implementation wins universally.
 
-These tables record the focused measurements used during the optimization work. Raw samples and the exact harness are not committed, and the checked-in `benchsuite` does not currently reproduce the count, quiet, list, stdin, color, or RSS scenarios below. Treat the figures as reported results rather than independently reproducible benchmark artifacts.
+These tables record historical focused measurements. Their raw samples and exact corpus snapshots are not committed, so treat the figures as reported results rather than independently reproducible artifacts. For new correctness-gated measurements of count, quiet, list, stdin, pipes, color, RSS, and source-tree searches, use the deterministic [investigation harness](benchsuite/README.md#correctness-gated-investigation-harness).
 
 ### 512 MiB English subtitle file
 

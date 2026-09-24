@@ -79,6 +79,7 @@ const stride_twos = [_]u8{
 /// Returns the stable representative of `cp`'s simple-case-fold class.
 /// Code points absent from the Unicode table are returned unchanged.
 pub fn canonical(cp: u21) u21 {
+    if (cp < 128) return if (cp >= 'a' and cp <= 'z') cp - 32 else cp;
     var low: usize = 0;
     var high: usize = firsts.len;
     while (low < high) {
@@ -99,11 +100,37 @@ pub fn canonical(cp: u21) u21 {
     return cp;
 }
 
+/// Enumerate the inverse of canonicalization without scanning Unicode. Each
+/// table range is affine, so it contributes at most one equivalent scalar.
+/// A small caller buffer bounds expansion; exhaustion must retain fallback.
+pub fn equivalents(cp: u21, buffer: []u21) ?[]const u21 {
+    if (buffer.len == 0) return null;
+    const representative = canonical(cp);
+    buffer[0] = representative;
+    var len: usize = 1;
+    for (firsts, lasts, deltas, 0..) |first, last, delta, i| {
+        const candidate = @as(i32, representative) - delta;
+        if (candidate < first or candidate > last) continue;
+        const stride: u2 = if (stride_twos[i / 8] & (@as(u8, 1) << @intCast(i % 8)) != 0) 2 else 1;
+        if (@mod(candidate - first, stride) != 0) continue;
+        if (len == buffer.len) return null;
+        buffer[len] = @intCast(candidate);
+        len += 1;
+    }
+    return buffer[0..len];
+}
+
 const testing = @import("std").testing;
 
 fn expectClass(comptime points: []const u21) !void {
     const expected = canonical(points[0]);
-    for (points) |point| try testing.expectEqual(expected, canonical(point));
+    for (points) |point| {
+        try testing.expectEqual(expected, canonical(point));
+        var buffer: [4]u21 = undefined;
+        const expanded = equivalents(point, &buffer).?;
+        try testing.expectEqual(points.len, expanded.len);
+        for (points) |member| try testing.expect(@import("std").mem.indexOfScalar(u21, expanded, member) != null);
+    }
 }
 
 test "representative case-fold classes" {
@@ -120,4 +147,18 @@ test "unrelated code points stay distinct" {
     try testing.expectEqual(@as(u21, 0x1F600), canonical(0x1F600));
     try testing.expect(canonical('a') != canonical('b'));
     try testing.expect(canonical('µ') != canonical('m'));
+}
+
+test "inverse folding covers every table member and never truncates a class" {
+    for (firsts, lasts) |first, last| {
+        var cp = first;
+        while (cp <= last) : (cp += 1) {
+            var buffer: [4]u21 = undefined;
+            const points = equivalents(cp, &buffer).?;
+            try testing.expect(@import("std").mem.indexOfScalar(u21, points, cp) != null);
+            for (points) |point| try testing.expectEqual(canonical(cp), canonical(point));
+        }
+    }
+    var short: [2]u21 = undefined;
+    try testing.expect(equivalents('K', &short) == null);
 }

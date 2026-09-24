@@ -22,10 +22,12 @@ const Dfa = struct {
     transitions: []u16,
     accepting: []bool,
     premultiplied: bool,
+    end_accepting: ?[]bool = null,
 
     fn deinit(self: *Dfa, allocator: std.mem.Allocator) void {
         allocator.free(self.transitions);
         allocator.free(self.accepting);
+        if (self.end_accepting) |ends| allocator.free(ends);
     }
 
     inline fn transition(self: *const Dfa, state: u16, byte: u8, comptime premultiplied: bool) u16 {
@@ -290,6 +292,7 @@ pub const Regex = struct {
     start: usize,
     match_state: usize, // Cache the match state index for fast checking
     literal_info: ?literal.LiteralInfo, // Extracted literal for SIMD pre-filtering
+    alternative_literal: ?literal.LiteralInfo = null,
     pattern_storage: ?[]u8, // Storage for the pattern (for literal extraction)
     counted_literal_info: ?literal.CountedGroupLiteral,
     required_alternation_info: ?literal.AlternationInfo,
@@ -303,6 +306,7 @@ pub const Regex = struct {
     has_assertions: bool,
     ignore_case: bool,
     unanchored_dfa: ?Dfa,
+    utf8_dfa: bool = false,
     word_dfa: ?WordDfa,
 
     pub const Options = struct {
@@ -330,9 +334,9 @@ pub const Regex = struct {
             if (re.word_dfa) |*dfa| dfa.deinit(allocator);
         }
 
-        // Assertions depend on the byte before/after the current position, so
-        // retain the assertion-aware NFA for those expressions.  DFA size is
-        // deliberately bounded: large subset constructions simply use NFA.
+        // Assertion DFAs retain beginning/end-of-line context. Unicode forms
+        // not lowered to byte transitions and oversized subset constructions
+        // continue to use the scalar, assertion-aware Pike fallback.
         var has_assertions = false;
         var scalar_sensitive = false;
         for (re.states.items) |state| switch (state.transition) {
@@ -343,7 +347,8 @@ pub const Regex = struct {
             },
             else => {},
         };
-        re.scalar_sensitive = scalar_sensitive;
+        // Even ASCII k/s can fold to non-ASCII Kelvin sign/long s.
+        re.scalar_sensitive = scalar_sensitive or options.ascii_case_insensitive;
         re.always_scalar = options.ascii_case_insensitive and containsNonAsciiBytes(pattern);
         re.has_assertions = has_assertions;
         if (re.states.items.len == 4 and pattern.len >= 4 and pattern[0] == '[' and
@@ -362,12 +367,21 @@ pub const Regex = struct {
                 if (!matches_ascii) re.unicode_class_state = re.start;
             }
         }
-        if (!has_assertions) {
-            re.unanchored_dfa = re.buildDfa(true) catch |err| switch (err) {
+        // Lower explicit Unicode literals and small positive classes to a
+        // bounded UTF-8 byte NFA before determinization. Large Unicode tables
+        // and folded classes retain the scalar fallback, avoiding compilation
+        // costs proportional to the Unicode character set on one-shot scans.
+        if ((options.ascii_case_insensitive or containsNonAsciiBytes(pattern)) and re.unicode_class_state == null) {
+            re.unanchored_dfa = re.buildUtf8Dfa() catch |err| switch (err) {
                 error.StateLimit => null,
                 error.OutOfMemory => return error.OutOfMemory,
             };
+            re.utf8_dfa = re.unanchored_dfa != null;
         }
+        if (re.unanchored_dfa == null) re.unanchored_dfa = re.buildDfa(true) catch |err| switch (err) {
+            error.StateLimit => null,
+            error.OutOfMemory => return error.OutOfMemory,
+        };
 
         // Detect if pattern starts with .* (greedy match-all)
         // This enables optimization in findWithSuffixFilter
@@ -397,6 +411,13 @@ pub const Regex = struct {
                 .position = info.position,
                 .min_offset = info.min_offset,
             };
+            if (counted == null) {
+                if (literal.extractAlternativeLiteral(pattern, info)) |alternative| {
+                    const offset = @intFromPtr(alternative.literal.ptr) - @intFromPtr(pattern.ptr);
+                    re.alternative_literal = alternative;
+                    re.alternative_literal.?.literal = re.pattern_storage.?[offset..][0..alternative.literal.len];
+                }
+            }
             if (counted) |group| {
                 const counted_start = @intFromPtr(group.literal.ptr) - @intFromPtr(pattern.ptr);
                 re.counted_literal_info = .{
@@ -540,18 +561,19 @@ pub const Regex = struct {
     /// such as count, files-with-matches and uncolored output only need to know
     /// which line matched. The unanchored DFA can answer that in one pass and
     /// stop at its first accepting state.
-    pub fn findEndFrom(self: *const Regex, input: []const u8, start_offset: usize) ?usize {
+    /// Align this hot entry independently of unrelated matcher code growth.
+    pub fn findEndFrom(self: *const Regex, input: []const u8, start_offset: usize) align(64) ?usize {
         if (start_offset >= input.len) return null;
         if (self.any_run_info) |info| return if (self.findAnyRunFrom(input, start_offset, info)) |match| match.end else null;
         if (self.isSingleAny()) return if (self.findSingleAnyFrom(input, start_offset)) |match| match.end else null;
         if (self.unicode_class_state != null) {
             return if (self.findUnicodeClassFrom(input, start_offset)) |match| match.end else null;
         }
-        if (self.literal_info) |info| return self.findEndWithLiteral(input, info, start_offset);
-        if (self.required_alternation_info != null) {
+        if (self.literal_info != null) return self.findEndWithLiteral(input, self.selectedLiteral(input, start_offset), start_offset);
+        if (self.required_alternation_info != null and !(self.ignore_case and self.utf8_dfa)) {
             return if (self.findWithRequiredAlternation(input, start_offset)) |match| match.end else null;
         }
-        if (self.needsScalarNfa(input[start_offset..])) {
+        if (!self.utf8_dfa and self.needsScalarNfa(input[start_offset..])) {
             return if (self.findLinearFrom(input, start_offset)) |match| match.end else null;
         }
         if (self.unanchored_dfa != null) return self.unanchoredDfaHit(input, start_offset);
@@ -569,8 +591,15 @@ pub const Regex = struct {
                     continue;
                 }
                 const line_end = lit_pos + (simd.findNewline(input[lit_pos..]) orelse (input.len - lit_pos));
-                if (self.matchEndAt(input[0..line_end], lit_pos)) |end| return end;
-                search_pos = lit_pos + 1;
+                // Existence mode can use the DFA from this candidate onward;
+                // unlike a span query it need not recover a greedy start/end.
+                if (self.unanchored_dfa != null and (self.utf8_dfa or !self.needsScalarNfa(input[lit_pos..line_end]))) {
+                    if (self.unanchoredDfaHit(input[0..line_end], lit_pos)) |end| return end;
+                    search_pos = if (line_end < input.len) line_end + 1 else input.len;
+                } else {
+                    if (self.matchEndAt(input[0..line_end], lit_pos)) |end| return end;
+                    search_pos = lit_pos + 1;
+                }
                 continue;
             }
 
@@ -578,7 +607,7 @@ pub const Regex = struct {
             while (line_start > start_offset and input[line_start - 1] != '\n') line_start -= 1;
             const line_end = lit_pos + (simd.findNewline(input[lit_pos..]) orelse (input.len - lit_pos));
 
-            if (self.needsScalarNfa(input[line_start..line_end])) {
+            if (!self.utf8_dfa and self.needsScalarNfa(input[line_start..line_end])) {
                 if (self.findLinearFrom(input[0..line_end], line_start)) |match| return match.end;
             } else {
                 if (self.unanchoredDfaHit(input[0..line_end], line_start)) |end| return end;
@@ -586,18 +615,47 @@ pub const Regex = struct {
                     if (self.findLinearFrom(input[0..line_end], line_start)) |match| return match.end;
                 }
             }
-            search_pos = lit_pos + 1;
+            // The verifier searched the whole candidate line, not just this
+            // occurrence. Do not rescan it for each repeated required literal.
+            search_pos = if (line_end < input.len) line_end + 1 else input.len;
         }
         return null;
+    }
+
+    threadlocal var filter_owner: ?*const Regex = null;
+    threadlocal var filter_alternative: bool = false;
+
+    fn selectedLiteral(self: *const Regex, input: []const u8, start: usize) literal.LiteralInfo {
+        const primary = self.literal_info.?;
+        const alternative = self.alternative_literal orelse return primary;
+        // Matchers are shared by workers. Cache only a choice (never borrowed
+        // input) per thread, and resample on each buffer's first search.
+        if (filter_owner != self or start == 0) {
+            const sample = input[start..@min(input.len, start + 4096)];
+            const primary_hits = sampleLiteralHits(sample, primary.literal);
+            const alternative_hits = sampleLiteralHits(sample, alternative.literal);
+            filter_alternative = alternative_hits * 2 < primary_hits;
+            filter_owner = self;
+        }
+        return if (filter_alternative) alternative else primary;
+    }
+
+    fn sampleLiteralHits(input: []const u8, needle: []const u8) usize {
+        var hits: usize = 0;
+        var pos: usize = 0;
+        while (hits < 64) : (hits += 1) {
+            const found = simd.findSubstringFrom(input, needle, pos) orelse break;
+            pos = found + needle.len;
+        }
+        return hits;
     }
 
     pub fn supportsFastLineCount(self: *const Regex) bool {
         if (self.empty_line_only or self.any_run_info != null or self.unicode_class_state != null) return true;
         if (self.unanchored_dfa == null) return false;
-        if (self.literal_info != null or self.required_alternation_info != null) return false;
+        if (self.required_alternation_info != null and !(self.ignore_case and self.utf8_dfa)) return false;
         for (self.states.items) |state| switch (state.transition) {
             .char => |byte| if (byte == '\n') return false,
-            .line_start, .line_end => return false,
             else => {},
         };
         return true;
@@ -713,14 +771,12 @@ pub const Regex = struct {
             if (pos > 0 and pos + simd.VECTOR_WIDTH + 1 <= input.len) {
                 const scan = simd.scanAsciiWordDotCandidate(input, pos);
                 if (scan.candidate) |candidate| {
-                    if (std.mem.lastIndexOfScalar(u8, input[line_start..candidate], '\n')) |newline| {
-                        line_start += newline + 1;
-                    }
                     const end = candidate + 1;
                     const line_end = end + (simd.findNewline(input[end..]) orelse (input.len - end));
-                    if (check_nul) {
+                    if (check_nul and binary_offset == null) {
+                        if (std.mem.lastIndexOfScalar(u8, input[line_start..candidate], '\n')) |newline| line_start += newline + 1;
                         if (simd.findByteValue(input[line_start..line_end], 0)) |nul| {
-                            if (binary_offset == null) binary_offset = line_start + nul;
+                            binary_offset = line_start + nul;
                         }
                     }
                     count += 1;
@@ -732,9 +788,8 @@ pub const Regex = struct {
                 }
                 if (scan.scanned > 0) {
                     const scanned_end = pos + scan.scanned;
-                    if (std.mem.lastIndexOfScalar(u8, input[line_start..scanned_end], '\n')) |newline| {
-                        line_start += newline + 1;
-                    }
+                    // Only a matching line needs its start for NUL reporting.
+                    // Avoid rescanning a long rejected ASCII region backwards.
                     previous_word = isAsciiWord(input[scanned_end - 1]);
                     pos = scanned_end;
                     continue;
@@ -766,11 +821,12 @@ pub const Regex = struct {
                 const next = decodeScalar(input, end);
                 break :blk !next.valid or matcher_mod.Matcher.isWordCodepoint(next.codepoint);
             };
-            if ((pos == line_start or !previous_word) and !next_is_word) {
+            if (!previous_word and !next_is_word) {
                 const line_end = end + (simd.findNewline(input[end..]) orelse (input.len - end));
-                if (check_nul) {
+                if (check_nul and binary_offset == null) {
+                    if (std.mem.lastIndexOfScalar(u8, input[line_start..pos], '\n')) |newline| line_start += newline + 1;
                     if (simd.findByteValue(input[line_start..line_end], 0)) |nul| {
-                        if (binary_offset == null) binary_offset = line_start + nul;
+                        binary_offset = line_start + nul;
                     }
                 }
                 count += 1;
@@ -795,20 +851,54 @@ pub const Regex = struct {
     /// a reverse line-boundary scan for every dense match.
     pub fn countMatchingLines(self: *const Regex, input: []const u8, check_nul: bool) ?matcher_mod.LineCount {
         if (!self.supportsFastLineCount()) return null;
-        if (self.always_scalar) return self.countScalarLines(input, check_nul, false);
+        if (self.always_scalar and !self.utf8_dfa) return self.countScalarLines(input, check_nul, false);
         if (self.empty_line_only) return .{ .count = simd.countEmptyLines(input), .binary_offset = null };
         if (self.any_run_info) |info| return self.countAnyRunLines(input, info.minimum, check_nul);
         if (self.unicode_class_state != null) return self.countUnicodeClassLines(input, check_nul);
+        if (self.literal_info != null) {
+            const info = self.selectedLiteral(input, 0);
+            // A long literal prefix with a small assertion tail (e.g. foo$)
+            // is cheap to verify even on every line. Do not replace SIMD
+            // skipping with a byte-at-a-time scan of the entire line.
+            if (self.has_assertions and info.position == .prefix and
+                info.literal.len >= self.states.items.len / 2) return self.countFilteredLines(input, check_nul);
+            const sample = input[0..@min(input.len, 4096)];
+            const hits = sampleLiteralHits(sample, info.literal);
+            const lines = simd.countNewlines(sample);
+            // Dense candidates pay for two scans (filter and verifier).
+            // Sparse/absent candidates must keep SIMD skipping, not a full DFA.
+            if (hits == 0 or hits < @max(1, lines)) return self.countFilteredLines(input, check_nul);
+        }
         const dfa = &self.unanchored_dfa.?;
         if (dfa.accepting[0]) {
             const count = simd.countNewlines(input) + @intFromBool(input.len > 0 and input[input.len - 1] != '\n');
             const binary_offset = if (check_nul) simd.findByteValue(input, 0) else null;
             return .{ .count = count, .binary_offset = binary_offset };
         }
-        return if (dfa.premultiplied)
-            self.countMatchingLinesDfa(input, check_nul, true)
+        return if (self.has_assertions)
+            self.countMatchingLinesDfa(input, check_nul, false, true)
+        else if (dfa.premultiplied)
+            self.countMatchingLinesDfa(input, check_nul, true, false)
         else
-            self.countMatchingLinesDfa(input, check_nul, false);
+            self.countMatchingLinesDfa(input, check_nul, false, false);
+    }
+
+    fn countFilteredLines(self: *const Regex, input: []const u8, check_nul: bool) matcher_mod.LineCount {
+        var count: usize = 0;
+        var pos: usize = 0;
+        var binary_offset: ?usize = null;
+        while (self.findEndFrom(input, pos)) |end| {
+            const line_end = end + (simd.findNewline(input[end..]) orelse (input.len - end));
+            if (check_nul and binary_offset == null) {
+                var line_start = end;
+                while (line_start > pos and input[line_start - 1] != '\n') line_start -= 1;
+                if (simd.findByteValue(input[line_start..line_end], 0)) |nul| binary_offset = line_start + nul;
+            }
+            count += 1;
+            if (line_end == input.len) break;
+            pos = line_end + 1;
+        }
+        return .{ .count = count, .binary_offset = binary_offset };
     }
 
     fn countMatchingLinesDfa(
@@ -816,8 +906,10 @@ pub const Regex = struct {
         input: []const u8,
         check_nul: bool,
         comptime premultiplied: bool,
+        comptime assertions: bool,
     ) matcher_mod.LineCount {
         const dfa = &self.unanchored_dfa.?;
+        const needs_scalar = self.scalar_sensitive and !self.utf8_dfa;
         var count: usize = 0;
         var state: u16 = 0;
         var line_start: usize = 0;
@@ -827,13 +919,19 @@ pub const Regex = struct {
         while (pos < input.len) {
             const byte = input[pos];
             if (byte == '\n') {
+                if (assertions and dfa.end_accepting.?[state]) {
+                    count += 1;
+                    if (check_nul and binary_offset == null) {
+                        if (simd.findByteValue(input[line_start..pos], 0)) |nul| binary_offset = line_start + nul;
+                    }
+                }
                 pos += 1;
                 line_start = pos;
                 state = 0;
                 continue;
             }
 
-            if (self.scalar_sensitive and byte >= 0x80) {
+            if (needs_scalar and byte >= 0x80) {
                 const line_end = pos + (simd.findNewline(input[pos..]) orelse (input.len - pos));
                 if (check_nul) {
                     if (simd.findByteValue(input[line_start..line_end], 0)) |nul| {
@@ -841,7 +939,7 @@ pub const Regex = struct {
                     }
                 }
                 if (self.findEndFrom(input[line_start..line_end], 0) != null) count += 1;
-                if (line_end == input.len) break;
+                if (line_end == input.len) return .{ .count = count, .binary_offset = binary_offset };
                 pos = line_end + 1;
                 line_start = pos;
                 state = 0;
@@ -861,10 +959,16 @@ pub const Regex = struct {
                 }
             }
             count += 1;
-            if (line_end == input.len) break;
+            if (line_end == input.len) return .{ .count = count, .binary_offset = binary_offset };
             pos = line_end + 1;
             line_start = pos;
             state = 0;
+        }
+        if (assertions and line_start < input.len and dfa.end_accepting.?[state]) {
+            count += 1;
+            if (check_nul and binary_offset == null) {
+                if (simd.findByteValue(input[line_start..], 0)) |nul| binary_offset = line_start + nul;
+            }
         }
         return .{ .count = count, .binary_offset = binary_offset };
     }
@@ -886,7 +990,7 @@ pub const Regex = struct {
             };
         }
         if (self.required_alternation_info != null) return self.findWithRequiredAlternation(input, start_offset);
-        if (self.needsScalarNfa(input[start_offset..])) return self.findLinearFrom(input, start_offset);
+        if (!self.utf8_dfa and self.needsScalarNfa(input[start_offset..])) return self.findLinearFrom(input, start_offset);
         if (self.unanchoredDfaHit(input, start_offset)) |hit_end| {
             var start = start_offset;
             while (start <= hit_end) : (start += 1) {
@@ -1045,6 +1149,8 @@ pub const Regex = struct {
             const line = input[line_start..line_end];
             const matches = if (word_boundary)
                 self.findWordFrom(line, 0) != null
+            else if (line.len == 0)
+                self.matchAt(line, 0) != null
             else
                 self.findEndFrom(line, 0) != null;
             if (matches) {
@@ -1108,17 +1214,57 @@ pub const Regex = struct {
 
     fn unanchoredDfaHit(self: *const Regex, input: []const u8, start: usize) ?usize {
         const dfa = &(self.unanchored_dfa orelse return null);
+        if (self.has_assertions) return self.assertionDfaHit(input, start);
         return if (dfa.premultiplied)
             unanchoredDfaHitImpl(dfa, input, start, true)
         else
             unanchoredDfaHitImpl(dfa, input, start, false);
     }
 
+    // State zero is the beginning-of-line closure, state one the interior
+    // closure. End assertions are evaluated BEFORE consuming a newline/EOF.
+    // This path answers existence only; Pike still recovers ordered spans.
+    fn assertionDfaHit(self: *const Regex, input: []const u8, start: usize) ?usize {
+        const dfa = &self.unanchored_dfa.?;
+        var state: u16 = if (start == 0 or input[start - 1] == '\n') 0 else 1;
+        if (dfa.accepting[state]) return start;
+        var pos = start;
+        while (pos <= input.len) : (pos += 1) {
+            if (pos == input.len or input[pos] == '\n') {
+                if (dfa.end_accepting.?[state]) return pos;
+                if (pos == input.len) return null;
+                state = 0;
+                if (dfa.accepting[0]) return pos + 1;
+                continue;
+            }
+            const transition = dfa.transition(state, input[pos], false);
+            state = Dfa.nextState(transition, false);
+            if (transition & DFA_ACCEPTING != 0) return pos + 1;
+        }
+        return null;
+    }
+
     fn unanchoredDfaHitImpl(dfa: *const Dfa, input: []const u8, start: usize, comptime premultiplied: bool) ?usize {
         if (dfa.accepting[0]) return start;
         var state: u16 = 0;
-        for (input[start..], start..) |c, pos| {
-            const transition = dfa.transition(state, c, premultiplied);
+        var pos = start;
+        // Unanchored construction injects a nonempty start subset into every
+        // transition, so these rows cannot be dead. Check acceptance once per
+        // four bytes, recovering the earliest accepting end only on a hit.
+        while (pos + 4 <= input.len) : (pos += 4) {
+            var transitions: [4]u16 = undefined;
+            var accepted: u16 = 0;
+            inline for (0..4) |i| {
+                transitions[i] = dfa.transition(state, input[pos + i], premultiplied);
+                state = Dfa.nextState(transitions[i], premultiplied);
+                accepted |= transitions[i];
+            }
+            if (accepted & DFA_ACCEPTING != 0) {
+                inline for (0..4) |i| if (transitions[i] & DFA_ACCEPTING != 0) return pos + i + 1;
+            }
+        }
+        while (pos < input.len) : (pos += 1) {
+            const transition = dfa.transition(state, input[pos], premultiplied);
             if (transition == DFA_DEAD) return null;
             if (transition & DFA_ACCEPTING != 0) return pos + 1;
             state = Dfa.nextState(transition, premultiplied);
@@ -1235,8 +1381,12 @@ pub const Regex = struct {
         comptime unanchored: bool,
         comptime word_boundary: bool,
     ) ?matcher_mod.MatchResult {
-        var list_a = PikeThreadList{};
-        var list_b = PikeThreadList{};
+        // Aggregate initialization lets LLVM zero the undefined thread arrays
+        // too (two 4 KiB clears per search). Only these headers need resetting.
+        var list_a: PikeThreadList = undefined;
+        var list_b: PikeThreadList = undefined;
+        list_a.clear();
+        list_b.clear();
         var current = &list_a;
         var next = &list_b;
         var candidate: ?matcher_mod.MatchResult = null;
@@ -1521,6 +1671,95 @@ pub const Regex = struct {
         }
     }
 
+    fn buildUtf8Dfa(self: *const Regex) error{ OutOfMemory, StateLimit }!Dfa {
+        var lowered = self.*;
+        // Fold scalars before UTF-8 encoding; byte-wise folding can corrupt
+        // continuation bytes and misses Kelvin sign/long s equivalences.
+        lowered.ignore_case = false;
+        lowered.states = .empty;
+        defer lowered.states.deinit(self.allocator);
+        try lowered.states.appendSlice(self.allocator, self.states.items);
+        for (self.states.items, 0..) |state, index| {
+            const out = state.out1 orelse continue;
+            var root: ?usize = null;
+            switch (state.transition) {
+                .char => |cp| {
+                    if (self.ignore_case) {
+                        var folded: [4]u21 = undefined;
+                        const equivalents = @import("unicode_case.zig").equivalents(cp, &folded) orelse return error.StateLimit;
+                        for (equivalents) |equivalent| try lowered.addUtf8Scalar(&root, equivalent, out);
+                    } else {
+                        if (cp < 0x80) continue;
+                        try lowered.addUtf8Scalar(&root, cp, out);
+                    }
+                },
+                .any => {
+                    // Canonical UTF-8 only: exclude overlong encodings,
+                    // surrogates, values above U+10FFFF and stray continuations.
+                    const sequences = [_]struct { lo: [4]u8, hi: [4]u8, len: usize }{
+                        .{ .lo = .{ 0, 0, 0, 0 }, .hi = .{ 0x7f, 0, 0, 0 }, .len = 1 },
+                        .{ .lo = .{ 0xc2, 0x80, 0, 0 }, .hi = .{ 0xdf, 0xbf, 0, 0 }, .len = 2 },
+                        .{ .lo = .{ 0xe0, 0xa0, 0x80, 0 }, .hi = .{ 0xe0, 0xbf, 0xbf, 0 }, .len = 3 },
+                        .{ .lo = .{ 0xe1, 0x80, 0x80, 0 }, .hi = .{ 0xec, 0xbf, 0xbf, 0 }, .len = 3 },
+                        .{ .lo = .{ 0xed, 0x80, 0x80, 0 }, .hi = .{ 0xed, 0x9f, 0xbf, 0 }, .len = 3 },
+                        .{ .lo = .{ 0xee, 0x80, 0x80, 0 }, .hi = .{ 0xef, 0xbf, 0xbf, 0 }, .len = 3 },
+                        .{ .lo = .{ 0xf0, 0x90, 0x80, 0x80 }, .hi = .{ 0xf0, 0xbf, 0xbf, 0xbf }, .len = 4 },
+                        .{ .lo = .{ 0xf1, 0x80, 0x80, 0x80 }, .hi = .{ 0xf3, 0xbf, 0xbf, 0xbf }, .len = 4 },
+                        .{ .lo = .{ 0xf4, 0x80, 0x80, 0x80 }, .hi = .{ 0xf4, 0x8f, 0xbf, 0xbf }, .len = 4 },
+                    };
+                    for (sequences) |sequence| try lowered.addByteSequence(&root, sequence.lo[0..sequence.len], sequence.hi[0..sequence.len], out);
+                },
+                .char_class => |cc| {
+                    if (self.ignore_case or cc.negated or cc.non_ascii != .none) return error.StateLimit;
+                    var ascii = CharClass.init(false);
+                    for (0..128) |byte| if (cc.containsRaw(@intCast(byte))) {
+                        ascii.add(@intCast(byte));
+                    };
+                    root = try lowered.appendByteState(.{ .transition = .{ .char_class = ascii }, .out1 = out });
+                    for (128..256) |cp| if (cc.containsRaw(@intCast(cp))) {
+                        try lowered.addUtf8Scalar(&root, @intCast(cp), out);
+                    };
+                    for (self.class_ranges.items[cc.range_start..][0..cc.range_count]) |range| {
+                        if (range.end - range.start > 64) return error.StateLimit;
+                        var cp = range.start;
+                        while (cp <= range.end) : (cp += 1) try lowered.addUtf8Scalar(&root, cp, out);
+                    }
+                },
+                else => continue,
+            }
+            lowered.states.items[index] = .{ .transition = .epsilon, .out1 = root };
+        }
+        return lowered.buildDfa(true);
+    }
+
+    fn appendByteState(self: *Regex, state: State) error{ OutOfMemory, StateLimit }!usize {
+        if (self.states.items.len >= MAX_STATES) return error.StateLimit;
+        const index = self.states.items.len;
+        try self.states.append(self.allocator, state);
+        return index;
+    }
+
+    fn addUtf8Scalar(self: *Regex, root: *?usize, cp: u21, out: usize) error{ OutOfMemory, StateLimit }!void {
+        var bytes: [4]u8 = undefined;
+        const len = std.unicode.utf8Encode(cp, &bytes) catch return error.StateLimit;
+        try self.addByteSequence(root, bytes[0..len], bytes[0..len], out);
+    }
+
+    fn addByteSequence(self: *Regex, root: *?usize, lo: []const u8, hi: []const u8, out: usize) error{ OutOfMemory, StateLimit }!void {
+        var next = out;
+        var i = lo.len;
+        while (i > 0) {
+            i -= 1;
+            var cc = CharClass.init(false);
+            cc.addRange(lo[i], hi[i]);
+            next = try self.appendByteState(.{ .transition = .{ .char_class = cc }, .out1 = next });
+        }
+        root.* = if (root.*) |previous|
+            try self.appendByteState(.{ .transition = .epsilon, .out1 = previous, .out2 = next })
+        else
+            next;
+    }
+
     fn buildDfa(self: *const Regex, unanchored: bool) error{ OutOfMemory, StateLimit }!Dfa {
         const allocator = self.allocator;
         var subsets: std.ArrayListUnmanaged(StateBitset) = .empty;
@@ -1531,9 +1770,16 @@ pub const Regex = struct {
         errdefer accepting.deinit(allocator);
 
         var initial = StateBitset.init();
-        self.addStateWithEpsilon(&initial, self.start);
+        self.addStateWithContext(&initial, self.start, self.has_assertions, false);
         try subsets.append(allocator, initial);
         try accepting.append(allocator, initial.isSet(self.match_state));
+        var interior = initial;
+        if (self.has_assertions) {
+            interior.clear();
+            self.addStateWithContext(&interior, self.start, false, false);
+            try subsets.append(allocator, interior);
+            try accepting.append(allocator, interior.isSet(self.match_state));
+        }
         var index: usize = 0;
         while (index < subsets.items.len) : (index += 1) {
             const subset = subsets.items[index];
@@ -1543,13 +1789,14 @@ pub const Regex = struct {
                 while (iter.next()) |state_idx| {
                     const state = self.states.items[state_idx];
                     if (self.matchTransition(state.transition, @intCast(byte)))
-                        if (state.out1) |out| self.addStateWithEpsilon(&next, out);
+                        if (state.out1) |out| self.addStateWithContext(&next, out, false, false);
                 }
                 if (unanchored) {
-                    for (initial.bits, 0..) |word, w| next.bits[w] |= word;
+                    for (interior.bits, 0..) |word, w| next.bits[w] |= word;
                 }
                 var found: ?usize = null;
                 for (subsets.items, 0..) |known, known_idx| {
+                    if (self.has_assertions and known_idx == 0) continue;
                     if (std.mem.eql(u64, &known.bits, &next.bits)) {
                         found = known_idx;
                         break;
@@ -1567,7 +1814,17 @@ pub const Regex = struct {
                     DFA_DEAD);
             }
         }
-        const premultiplied = accepting.items.len <= 128;
+        const ends = if (self.has_assertions) try allocator.alloc(bool, subsets.items.len) else null;
+        errdefer if (ends) |values| allocator.free(values);
+        if (ends) |values| {
+            for (subsets.items, 0..) |subset, i| {
+                var closed = StateBitset.init();
+                var iter = subset.iterator();
+                while (iter.next()) |state| self.addStateWithContext(&closed, state, i == 0, true);
+                values[i] = closed.isSet(self.match_state);
+            }
+        }
+        const premultiplied = !self.has_assertions and accepting.items.len <= 128;
         if (premultiplied) {
             for (transitions.items) |*transition| {
                 if (transition.* == DFA_DEAD) continue;
@@ -1583,7 +1840,24 @@ pub const Regex = struct {
             .transitions = transition_slice,
             .accepting = accepting_slice,
             .premultiplied = premultiplied,
+            .end_accepting = ends,
         };
+    }
+
+    fn addStateWithContext(self: *const Regex, states: *StateBitset, index: usize, bol: bool, eol: bool) void {
+        if (states.isSet(index)) return;
+        states.set(index);
+        const state = self.states.items[index];
+        const follows = switch (state.transition) {
+            .epsilon => true,
+            .line_start => bol,
+            .line_end => eol,
+            else => false,
+        };
+        if (follows) {
+            if (state.out1) |out| self.addStateWithContext(states, out, bol, eol);
+            if (state.out2) |out| self.addStateWithContext(states, out, bol, eol);
+        }
     }
 
     fn buildWordDfa(self: *const Regex) error{ OutOfMemory, StateLimit }!WordDfa {
@@ -2907,4 +3181,184 @@ test "regex bracket classes support Unicode literals and ranges" {
     var negated = try Regex.compile(allocator, "[^é]+");
     defer negated.deinit();
     try std.testing.expectEqual(matcher_mod.MatchResult{ .start = 2, .end = 3 }, negated.find("éx").?);
+}
+
+test "assertion DFA distinguishes line starts interiors and EOF" {
+    const patterns = [_][]const u8{ "^a$", "(^a|b$)", "a^", "$a", "$^", "(^$|ab$)" };
+    const inputs = [_][]const u8{ "a", "za", "zb", "ab", "", "x\n\na", "a\r" };
+    const expected = [_][7]bool{
+        .{ true, false, false, false, false, true, false },
+        .{ true, false, true, true, false, true, true },
+        .{ false, false, false, false, false, false, false },
+        .{ false, false, false, false, false, false, false },
+        .{ false, false, false, false, true, true, false },
+        .{ false, false, false, true, true, true, false },
+    };
+    for (patterns, expected) |pattern, matches| {
+        var re = try Regex.compile(std.testing.allocator, pattern);
+        defer re.deinit();
+        try std.testing.expect(re.unanchored_dfa != null);
+        for (inputs, matches) |input, match| {
+            try std.testing.expectEqual(match, re.assertionDfaHit(input, 0) != null);
+        }
+    }
+    var anchored = try Regex.compile(std.testing.allocator, "^a$");
+    defer anchored.deinit();
+    try std.testing.expect(anchored.findEndFrom("za", 1) == null);
+    try std.testing.expectEqual(@as(?usize, 3), anchored.findEndFrom("z\na", 2));
+}
+
+test "UTF-8 byte DFA accepts scalars not malformed or partial encodings" {
+    var re = try Regex.compile(std.testing.allocator, "^α.$");
+    defer re.deinit();
+    try std.testing.expect(re.utf8_dfa);
+    for ([_][]const u8{ "αx", "αé", "α中", "α😀", "α\xf4\x8f\xbf\xbf" }) |input| {
+        try std.testing.expectEqual(@as(?usize, input.len), re.findEndFrom(input, 0));
+    }
+    for ([_][]const u8{ "α", "αxx", "α\xc0\xaf", "α\xed\xa0\x80", "α\xf4\x90\x80\x80", "α\x80", "α\xe2\x82", "α\n" }) |input| {
+        try std.testing.expect(re.findEndFrom(input, 0) == null);
+    }
+    var range = try Regex.compile(std.testing.allocator, "[α-γ]+x");
+    defer range.deinit();
+    try std.testing.expect(range.utf8_dfa);
+    try std.testing.expectEqual(@as(?usize, 5), range.findEndFrom("αβx", 0));
+    try std.testing.expect(range.findEndFrom("δx", 0) == null);
+    var fallback = try Regex.compile(std.testing.allocator, "é\\w+");
+    defer fallback.deinit();
+    try std.testing.expect(!fallback.utf8_dfa);
+    try std.testing.expect(fallback.findEndFrom("é日本", 0) != null);
+}
+
+test "structural filters keep optional Unicode atoms optional" {
+    var re = try Regex.compile(std.testing.allocator, "é?x");
+    defer re.deinit();
+    try std.testing.expectEqual(@as(?usize, 1), re.findEndFrom("x", 0));
+    try std.testing.expectEqual(@as(?usize, 3), re.findEndFrom("éx", 0));
+    var nested = try Regex.compile(std.testing.allocator, "(ab|a)*z");
+    defer nested.deinit();
+    try std.testing.expectEqualStrings("z", nested.literal_info.?.literal);
+    try std.testing.expectEqual(@as(?usize, 5), nested.findEndFrom("aabaz", 0));
+}
+
+test "assertion DFA falls back for non-ASCII folds of ASCII patterns" {
+    var re = try Regex.compileWithOptions(std.testing.allocator, "^ks$", .{ .ascii_case_insensitive = true });
+    defer re.deinit();
+    try std.testing.expectEqual(@as(?usize, 5), re.findEndFrom("Kſ", 0));
+    try std.testing.expect(re.findEndFrom("Kx", 0) == null);
+}
+
+test "sampled literal dispatch resamples and preserves both required predicates" {
+    var re = try Regex.compile(std.testing.allocator, "ERROR.*completed");
+    defer re.deinit();
+    const suffix_dense = "completed\ncompleted\ncompleted\nERROR completed\n";
+    try std.testing.expectEqualStrings("ERROR", re.selectedLiteral(suffix_dense, 0).literal);
+    try std.testing.expectEqual(@as(?usize, suffix_dense.len - 1), re.findEndFrom(suffix_dense, 0));
+    const prefix_dense = "ERROR\nERROR\nERROR\nERROR completed";
+    try std.testing.expectEqualStrings("completed", re.selectedLiteral(prefix_dense, 0).literal);
+    try std.testing.expectEqual(@as(?usize, prefix_dense.len), re.findEndFrom(prefix_dense, 0));
+    try std.testing.expect(re.findEndFrom("completed\nERROR\n", 0) == null);
+}
+
+test "adaptive counting agrees on dense sparse and binary matching lines" {
+    var re = try Regex.compile(std.testing.allocator, "foo.*bar");
+    defer re.deinit();
+    try std.testing.expect(re.supportsFastLineCount());
+    const dense = re.countMatchingLines("foo bar\nfoo bar\n", true).?;
+    try std.testing.expectEqual(matcher_mod.LineCount{ .count = 2, .binary_offset = null }, dense);
+    const sparse = re.countMatchingLines("foo no\nother\nfoo\x00bar\nbar alone\n", true).?;
+    try std.testing.expectEqual(matcher_mod.LineCount{ .count = 1, .binary_offset = 16 }, sparse);
+    try std.testing.expectEqual(@as(usize, 0), re.countMatchingLines("foo\nbar\n", false).?.count);
+}
+
+test "assertion line counting retains empty lines EOF and scalar fallback" {
+    const patterns = [_][]const u8{ "^[ab]+$", "b$", "^a", "(^a|b$)", "$^", "^.$", "^é?$" };
+    const counts = [_]usize{ 3, 2, 2, 3, 1, 2, 2 };
+    const input = "\na\nab\né\nxx\nbb";
+    for (patterns, counts) |pattern, expected| {
+        var re = try Regex.compile(std.testing.allocator, pattern);
+        defer re.deinit();
+        try std.testing.expect(re.supportsFastLineCount());
+        try std.testing.expectEqual(expected, re.countMatchingLines(input, false).?.count);
+        try std.testing.expectEqual(@as(usize, 0), re.countMatchingLines("", false).?.count);
+    }
+    var re = try Regex.compile(std.testing.allocator, "^a.*b$");
+    defer re.deinit();
+    try std.testing.expectEqual(matcher_mod.LineCount{ .count = 2, .binary_offset = 1 }, re.countMatchingLines("a\x00b\naXb", true).?);
+}
+
+test "folded UTF8 DFA includes nonASCII equivalences without folding bytes" {
+    var re = try Regex.compileWithOptions(std.testing.allocator, "(école|k|s|µ|ß)", .{ .ascii_case_insensitive = true });
+    defer re.deinit();
+    try std.testing.expect(re.utf8_dfa);
+    try std.testing.expectEqual(@as(usize, 7), re.countMatchingLines("ÉCOLE\nK\nſ\nΜ\nμ\nẞ\nSS\n", false).?.count);
+    try std.testing.expect(re.findEndFrom("\xc0\xaf\xed\xa0\x80", 0) == null);
+    var ascii_re = try Regex.compileWithOptions(std.testing.allocator, "^ks$", .{ .ascii_case_insensitive = true });
+    defer ascii_re.deinit();
+    try std.testing.expect(ascii_re.utf8_dfa);
+    try std.testing.expectEqual(@as(usize, 2), ascii_re.countMatchingLines("KS\nKſ\nkx\n", false).?.count);
+}
+
+test "scalar assertion count fallback includes empty matching lines" {
+    var re = try Regex.compileWithOptions(std.testing.allocator, "([α-γ]é)?$", .{ .ascii_case_insensitive = true });
+    defer re.deinit();
+    try std.testing.expect(!re.utf8_dfa);
+    try std.testing.expectEqual(@as(usize, 3), re.countMatchingLines("\nΑÉ\nx\n", false).?.count);
+}
+
+test "unrolled DFA retains earliest end and nonpremultiplied row indexing" {
+    for ([_][]const u8{ "[ab]c", "a{130}b" }, [_]usize{ 1, 130 }) |pattern, run| {
+        var re = try Regex.compile(std.testing.allocator, pattern);
+        defer re.deinit();
+        if (run == 130) try std.testing.expect(!re.unanchored_dfa.?.premultiplied);
+        for (re.unanchored_dfa.?.transitions) |transition| try std.testing.expect(transition != DFA_DEAD);
+        for (0..8) |padding| {
+            var input: [160]u8 = [_]u8{'x'} ** 160;
+            @memset(input[padding..][0..run], 'a');
+            input[padding + run] = if (run == 1) 'c' else 'b';
+            try std.testing.expectEqual(@as(?usize, padding + run + 1), re.unanchoredDfaHit(&input, 0));
+            try std.testing.expectEqual(@as(?usize, padding + run + 1), re.unanchoredDfaHit(input[0 .. padding + run + 1], 0));
+            try std.testing.expect(re.unanchoredDfaHit(&input, padding + 1) == null);
+        }
+    }
+}
+
+test "word-dot deferred line start excludes NULs on skipped nonmatching lines" {
+    var re = try Regex.compile(std.testing.allocator, ".");
+    defer re.deinit();
+    var input = [_]u8{'a'} ** 236;
+    input[20] = 0;
+    input[128] = '\n';
+    @memcpy(input[229..], " α \x00q\n");
+    try std.testing.expectEqual(matcher_mod.LineCount{ .count = 1, .binary_offset = 233 }, re.countWordMatchingLines(&input, true).?);
+    input[233] = 'r';
+    try std.testing.expectEqual(matcher_mod.LineCount{ .count = 1, .binary_offset = null }, re.countWordMatchingLines(&input, true).?);
+}
+
+test "Unicode folding preserves ASCII branches nullable paths and EOF assertions" {
+    const Case = struct { pattern: []const u8, required: bool, ascii: []const u8, count: usize, ignore_case: bool = true };
+    for ([_]Case{
+        .{ .pattern = "éx|ΩΩ", .required = true, .ascii = "aaaa\x00\n", .count = 0 },
+        .{ .pattern = "^é.*K$", .required = true, .ascii = "exK\n", .count = 0 },
+        .{ .pattern = "é|k", .required = false, .ascii = "k\n", .count = 1 },
+        .{ .pattern = "K+", .required = false, .ascii = "kK\n", .count = 1 },
+        .{ .pattern = "é?x", .required = false, .ascii = "x\n", .count = 1 },
+        .{ .pattern = "abé|abc", .required = false, .ascii = "ABC\n", .count = 1 },
+        .{ .pattern = "é*", .required = false, .ascii = "abc\n", .count = 1 },
+        .{ .pattern = "^é?$", .required = false, .ascii = "\n", .count = 1 },
+        .{ .pattern = "a{130}é", .required = true, .ascii = "aaaa\n", .count = 0, .ignore_case = false },
+        .{ .pattern = "a{130}b|é", .required = false, .ascii = "a" ** 130 ++ "b\n", .count = 1, .ignore_case = false },
+    }) |case| {
+        var re = try Regex.compileWithOptions(std.testing.allocator, case.pattern, .{ .ascii_case_insensitive = case.ignore_case });
+        defer re.deinit();
+        try std.testing.expect(re.utf8_dfa);
+        if (!case.ignore_case) try std.testing.expect(!re.unanchored_dfa.?.premultiplied);
+        try std.testing.expectEqual(case.count, re.countMatchingLines(case.ascii, true).?.count);
+        if (case.required) {
+            try std.testing.expectEqual(@as(?usize, null), re.findEndFrom(case.ascii, 0));
+            try std.testing.expectEqual(@as(?matcher_mod.MatchResult, null), re.findFrom(case.ascii, 0));
+        }
+    }
+    var re = try Regex.compileWithOptions(std.testing.allocator, "éx|ΩΩ", .{ .ascii_case_insensitive = true });
+    defer re.deinit();
+    try std.testing.expectEqual(matcher_mod.LineCount{ .count = 1, .binary_offset = 7 }, re.countMatchingLines("aa\x00\nÉx\x00\n", true).?);
 }

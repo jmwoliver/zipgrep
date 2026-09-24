@@ -56,6 +56,10 @@ pub const Matcher = struct {
     fixed_teddy_plan: ?simd.SmallLiteralPlan,
 
     pub fn init(allocator: std.mem.Allocator, pattern: []const u8, ignore_case: bool, word_boundary: bool) !Matcher {
+        return initWithOptions(allocator, pattern, ignore_case, word_boundary, .{});
+    }
+
+    pub fn initWithOptions(allocator: std.mem.Allocator, pattern: []const u8, ignore_case: bool, word_boundary: bool, options: struct { unicode_alternation_dfa: bool = true }) !Matcher {
         if (containsLineTerminator(pattern)) return error.NewlineNotAllowed;
 
         // First, try to detect pure-literal alternation for AC optimization
@@ -92,6 +96,23 @@ pub const Matcher = struct {
             var ac = try aho_corasick.AhoCorasick.compile(allocator, patterns_to_use);
             errdefer ac.deinit();
 
+            // Unicode-folded alternatives cannot use the ASCII literal plan.
+            // Keep AC/span fallback, but compile an optional byte DFA for
+            // end-only searches. Oversized literal sets must remain valid.
+            var folded_regex: ?regex.Regex = null;
+            if (options.unicode_alternation_dfa and ignore_case and !alt_info.ascii_only and !word_boundary) {
+                folded_regex = regex.Regex.compileWithOptions(allocator, pattern, .{ .ascii_case_insensitive = true }) catch |err| switch (err) {
+                    error.OutOfMemory => return err,
+                    else => null,
+                };
+                if (folded_regex) |*re| {
+                    if (!re.utf8_dfa) {
+                        re.deinit();
+                        folded_regex = null;
+                    }
+                }
+            }
+
             // Free the lower_patterns array (but not the strings - AC doesn't own them either)
             // Actually AC doesn't copy the strings, so we need to keep them
             // Store them in a separate field
@@ -102,7 +123,7 @@ pub const Matcher = struct {
                 .ignore_case = ignore_case,
                 .word_boundary = word_boundary,
                 .is_literal = false, // Not a single literal
-                .regex_engine = null, // Don't need regex for pure-literal alternation
+                .regex_engine = folded_regex,
                 .lower_pattern = null,
                 .ac_automaton = ac,
                 .alternation_info = alt_info,
@@ -218,7 +239,7 @@ pub const Matcher = struct {
     /// Return only the end offset when callers do not need the matching span.
     /// Regex DFAs can avoid the more expensive leftmost/greedy span recovery.
     pub fn findFirstEndFrom(self: *const Matcher, haystack: []const u8, start_offset: usize) ?usize {
-        if (!self.word_boundary and !self.is_literal and !self.is_multi_literal and self.fixed_alternation_info == null) {
+        if (!self.word_boundary and !self.is_literal and self.fixed_alternation_info == null) {
             if (self.regex_engine) |*re| return re.findEndFrom(haystack, start_offset);
         }
         return if (self.findFirstFrom(haystack, start_offset)) |match| match.end else null;
@@ -517,8 +538,11 @@ pub const Matcher = struct {
         const info = self.alternation_info orelse return null;
         var earliest: ?MatchResult = null;
         for (info.literals) |alternative| {
-            const match = findUnicodeIgnoreCase(haystack, alternative, start_offset) orelse continue;
-            if (earliest == null or match.start < earliest.?.start) earliest = match;
+            // Equal starts retain source priority. A later alternative only
+            // needs to search starts before the best one already found.
+            const limit = if (earliest) |match| match.start else haystack.len;
+            const match = findUnicodeIgnoreCaseBefore(haystack, alternative, start_offset, limit) orelse continue;
+            earliest = match;
         }
         return earliest;
     }
@@ -704,8 +728,9 @@ pub const Matcher = struct {
         const info = self.alternation_info orelse return null;
         for (info.literals) |alternative| {
             if (self.ignore_case) {
-                const match = findUnicodeIgnoreCase(haystack, alternative, start) orelse continue;
-                if (match.start == start and (!require_boundary or isWordBoundaryMatch(haystack, start, match.end))) return match;
+                const len = foldedPrefixLen(haystack[start..], alternative) orelse continue;
+                const end = start + len;
+                if (!require_boundary or isWordBoundaryMatch(haystack, start, end)) return .{ .start = start, .end = end };
                 continue;
             }
             const end = start + alternative.len;
@@ -875,7 +900,7 @@ pub const Matcher = struct {
     }
 
     pub fn supportsFastRegexLineCount(self: *const Matcher) bool {
-        if (self.is_literal or self.is_multi_literal or self.fixed_alternation_info != null) return false;
+        if (self.is_literal or self.fixed_alternation_info != null) return false;
         if (self.regex_engine) |*re| {
             return if (self.word_boundary) re.supportsFastWordLineCount() else re.supportsFastLineCount();
         }
@@ -963,6 +988,7 @@ pub const Matcher = struct {
 
     fn decodeAt(bytes: []const u8, pos: usize) Decoded {
         if (pos >= bytes.len) return .{ .codepoint = 0, .len = 0, .valid = false };
+        if (bytes[pos] < 128) return .{ .codepoint = bytes[pos], .len = 1, .valid = true };
         const len = std.unicode.utf8ByteSequenceLength(bytes[pos]) catch
             return .{ .codepoint = bytes[pos], .len = 1, .valid = false };
         if (pos + len > bytes.len) return .{ .codepoint = bytes[pos], .len = 1, .valid = false };
@@ -1012,13 +1038,24 @@ pub const Matcher = struct {
     }
 
     pub fn findUnicodeIgnoreCase(haystack: []const u8, needle: []const u8, start_offset: usize) ?MatchResult {
+        return findUnicodeIgnoreCaseBefore(haystack, needle, start_offset, haystack.len);
+    }
+
+    fn findUnicodeIgnoreCaseBefore(haystack: []const u8, needle: []const u8, start_offset: usize, limit: usize) ?MatchResult {
         var pos = start_offset;
-        while (pos < haystack.len and (haystack[pos] & 0xc0) == 0x80) pos += 1;
-        while (pos < haystack.len) {
-            if (foldedPrefixLen(haystack[pos..], needle)) |len| {
-                return .{ .start = pos, .end = pos + len };
+        while (pos < limit and (haystack[pos] & 0xc0) == 0x80) pos += 1;
+        if (needle.len == 0) return if (pos < limit) .{ .start = pos, .end = pos } else null;
+        const first = decodeAt(needle, 0);
+        if (!first.valid) return null;
+        const folded_first = simpleFoldCodepoint(first.codepoint);
+        while (pos < limit) {
+            const decoded = decodeAt(haystack, pos);
+            if (decoded.valid and simpleFoldCodepoint(decoded.codepoint) == folded_first) {
+                if (foldedPrefixLen(haystack[pos + decoded.len ..], needle[first.len..])) |len| {
+                    return .{ .start = pos, .end = pos + decoded.len + len };
+                }
             }
-            pos += decodeAt(haystack, pos).len;
+            pos += decoded.len;
         }
         return null;
     }
@@ -1108,7 +1145,7 @@ test "fixed alternation Teddy verifies wildcard branches" {
     var m = try Matcher.init(allocator, pattern, false, false);
     defer m.deinit();
 
-    try std.testing.expect(m.fixed_teddy_plan != null);
+    try std.testing.expectEqual(simd.packed_shuffle_available, m.fixed_teddy_plan != null);
     try std.testing.expectEqual(MatchResult{ .start = 2, .end = 13 }, m.findFirst("xxMrs! Hudson").?);
     try std.testing.expect(!m.matches("Mrs\n Hudson"));
 }
@@ -1807,6 +1844,39 @@ test "multi-literal consecutive matches" {
     try std.testing.expectEqual(@as(usize, 0), result.?.start);
 }
 
+test "large multi-literal alternation is leftmost-first" {
+    const allocator = std.testing.allocator;
+    var m = try Matcher.init(allocator, "abcdef|b|x0|x1|x2|x3|x4|x5|x6", false, false);
+    defer m.deinit();
+
+    try std.testing.expectEqual(MatchResult{ .start = 0, .end = 6 }, m.findFirst("abcdef").?);
+    try std.testing.expectEqual(MatchResult{ .start = 2, .end = 8 }, m.findFirstFrom("zzabcdef", 2).?);
+}
+
+test "large multi-literal alternation preserves source priority at one start" {
+    const allocator = std.testing.allocator;
+    var m = try Matcher.init(allocator, "ab|abcdef|a|x0|x1|x2|x3|x4|x5", false, false);
+    defer m.deinit();
+
+    try std.testing.expectEqual(MatchResult{ .start = 0, .end = 2 }, m.findFirst("abcdef").?);
+}
+
+test "large multi-literal word boundary retries alternatives at one start" {
+    const allocator = std.testing.allocator;
+    var m = try Matcher.init(allocator, "a|ab|x0|x1|x2|x3|x4|x5|x6", false, true);
+    defer m.deinit();
+
+    try std.testing.expectEqual(MatchResult{ .start = 0, .end = 2 }, m.findFirst("ab ").?);
+}
+
+test "large case-insensitive multi-literal alternation is leftmost-first" {
+    const allocator = std.testing.allocator;
+    var m = try Matcher.init(allocator, "ABCDEF|B|X0|X1|X2|X3|X4|X5|X6", true, false);
+    defer m.deinit();
+
+    try std.testing.expectEqual(MatchResult{ .start = 0, .end = 6 }, m.findFirst("aBcDeF").?);
+}
+
 test "fixed alternation dots consume Unicode scalars" {
     const allocator = std.testing.allocator;
 
@@ -1849,4 +1919,29 @@ test "case-insensitive alternation line count falls back for Unicode folds" {
     const result = matcher.countMultiLiteralLines("none\x00\nK\nfoo\x00\nno\n", true).?;
     try std.testing.expectEqual(@as(usize, 2), result.count);
     try std.testing.expectEqual(@as(?usize, 13), result.binary_offset);
+}
+
+test "Unicode alternation without optional DFA retains Unicode matching" {
+    for ([_]bool{ false, true }) |accelerate| {
+        var matcher = try Matcher.initWithOptions(std.testing.allocator, "école|k", true, false, .{ .unicode_alternation_dfa = accelerate });
+        defer matcher.deinit();
+        try std.testing.expectEqual(accelerate, matcher.regex_engine != null);
+        try std.testing.expectEqual(MatchResult{ .start = 4, .end = 10 }, matcher.findFirst("abc ÉCOLE then K").?);
+        try std.testing.expectEqual(MatchResult{ .start = 3, .end = 6 }, matcher.findFirst("xx K").?);
+        try std.testing.expectEqual(@as(?MatchResult, null), matcher.findFirst("absent"));
+    }
+}
+
+test "bounded Unicode candidates preserve starts priority and full ends" {
+    var earlier = try Matcher.init(std.testing.allocator, "é|kxxé", true, false);
+    defer earlier.deinit();
+    try std.testing.expectEqual(MatchResult{ .start = 0, .end = 5 }, earlier.findFirst("kxxÉ").?);
+    var priority = try Matcher.init(std.testing.allocator, "école|é", true, false);
+    defer priority.deinit();
+    try std.testing.expectEqual(MatchResult{ .start = 0, .end = 6 }, priority.findFirst("ÉCOLE").?);
+    var word = try Matcher.init(std.testing.allocator, "é|éx", true, true);
+    defer word.deinit();
+    try std.testing.expectEqual(MatchResult{ .start = 1, .end = 4 }, word.findFirst(" ÉX!").?);
+    try std.testing.expectEqual(MatchResult{ .start = 2, .end = 5 }, Matcher.findUnicodeIgnoreCase("\xffxK", "k", 0).?);
+    try std.testing.expectEqual(@as(?MatchResult, null), Matcher.findUnicodeIgnoreCase("K", "k", 1));
 }
