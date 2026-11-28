@@ -1478,6 +1478,9 @@ fn findAnyTeddyKernel(
         } else first_members & second_members;
         var lanes: MaskType = @bitCast(candidates != zero);
         if (candidate_count) |cc| cc.* += @popCount(lanes);
+        if (lanes == 0) continue;
+        // Materialize per-lane pattern bits only for blocks with candidates
+        // (Zig 0.17 lowers this vector-to-array cast as a byte loop).
         const candidate_bytes: [VECTOR_WIDTH]u8 = @bitCast(candidates);
 
         while (lanes != 0) {

@@ -233,7 +233,7 @@ pub const DirReader = struct {
         if (is_linux) {
             while (true) {
                 if (self.pos >= self.end) {
-                    const n = try linuxResult(linux.getdents64(self.fd, self.buf.ptr, self.buf.len));
+                    const n = try linuxResult(linux.getdents64(self.fd, self.buf.ptr, @intCast(@min(self.buf.len, std.math.maxInt(u31)))));
                     if (n == 0) return null;
                     self.pos = 0;
                     self.end = n;
@@ -284,9 +284,10 @@ pub fn realpathAlloc(allocator: std.mem.Allocator, path: []const u8) ![]u8 {
         const fd = try openat(cwd, pz, .path_only);
         defer close(fd);
         var link: [32]u8 = undefined;
-        const proc = std.fmt.bufPrintZ(&link, "/proc/self/fd/{d}", .{fd}) catch unreachable;
+        const proc = std.fmt.bufPrint(link[0 .. link.len - 1], "/proc/self/fd/{d}", .{fd}) catch unreachable;
+        link[proc.len] = 0;
         var out: [std.fs.max_path_bytes]u8 = undefined;
-        const rc = linux.readlinkat(cwd, proc.ptr, &out, out.len);
+        const rc = linux.readlinkat(cwd, @ptrCast(&link), &out, out.len);
         if (linux.errno(rc) == .SUCCESS) return allocator.dupe(u8, out[0..rc]);
         // No /proc: fall back to a lexical absolute path.
         return lexicalAbsolute(allocator, path);
