@@ -7,6 +7,14 @@ const output = @import("output.zig");
 const matcher = @import("matcher.zig");
 const io = std.Io.Threaded.global_single_threaded.io();
 
+/// Print panic messages without stack-trace machinery (DWARF parsing,
+/// unwinding and section decompression add ~150 KiB of code).
+pub const panic = std.debug.simple_panic;
+pub const std_options: std.Options = .{
+    .enable_segfault_handler = false,
+    .allow_stack_tracing = false,
+};
+
 pub const ColorMode = enum { auto, always, never };
 pub const HeadingMode = enum { auto, always, never };
 

@@ -46,7 +46,7 @@ const ClassSet = struct {
     fn canonicalize(self: *ClassSet) void {
         const items = self.ranges.items;
         if (items.len == 0) return;
-        std.mem.sort(Range, items, {}, lessThan);
+        std.sort.pdq(Range, items, {}, lessThan);
         var w: usize = 0;
         for (items[1..]) |r| {
             if (@as(u32, r.lo) <= @as(u32, items[w].hi) + 1) {
@@ -136,7 +136,7 @@ fn foldMembers() []const u21 {
             n += 2;
         }
     }
-    std.mem.sort(u21, fold_members_storage[0..n], {}, std.sort.asc(u21));
+    std.sort.pdq(u21, fold_members_storage[0..n], {}, std.sort.asc(u21));
     var w: usize = 0;
     for (fold_members_storage[0..n]) |cp| {
         if (w == 0 or fold_members_storage[w - 1] != cp) {
@@ -919,9 +919,9 @@ const Cache = struct {
         self.accel_sid = NO_STATE;
         const sid = self.start_mid;
         if (self.info.items[sid / d.stride].accepting) return;
-        var escape = [_]bool{false} ** 256;
+        var escape: [256]bool = @splat(false);
         var density: f64 = 0;
-        var seen = [_]bool{false} ** 256;
+        var seen: [256]bool = @splat(false);
         for (0..256) |b| {
             const cls = d.classes[b];
             if (!seen[cls]) {
@@ -999,7 +999,7 @@ const Cache = struct {
     fn intern(self: *Cache, is_bol_in: bool) CacheError!u32 {
         if (self.failed) return error.OutOfMemory;
         const is_bol = is_bol_in and self.owner.has_bol;
-        std.mem.sort(u32, self.recorded.items, {}, std.sort.asc(u32));
+        std.sort.pdq(u32, self.recorded.items, {}, std.sort.asc(u32));
         // Key = sorted set followed by a context marker.
         try self.recorded.append(self.gpa, if (is_bol) 1 else 0);
         const key = self.recorded.items;
@@ -1169,7 +1169,7 @@ pub const LineDfa = struct {
         };
 
         // Byte equivalence classes; '\n' always gets its own class.
-        var boundary = [_]bool{false} ** 257;
+        var boundary: [257]bool = @splat(false);
         boundary[0] = true;
         boundary['\n'] = true;
         boundary['\n' + 1] = true;

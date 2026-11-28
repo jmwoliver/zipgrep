@@ -3,6 +3,8 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
+    // Release binaries ship without DWARF: debug info is ~80% of the file.
+    const strip = b.option(bool, "strip", "Strip debug info (default: on for release builds)") orelse (optimize != .Debug);
 
     // Main executable
     const exe = b.addExecutable(.{
@@ -11,6 +13,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = target,
             .optimize = optimize,
+            .strip = strip,
         }),
     });
 
