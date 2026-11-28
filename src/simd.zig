@@ -5,7 +5,7 @@ const builtin = @import("builtin");
 // AVX-512 here: wider vectors down-clock common server CPUs enough to reduce
 // end-to-end scan throughput.
 pub const VECTOR_WIDTH: usize = if (builtin.cpu.arch == .x86_64)
-    if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) 32 else 16
+    if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx512bw)) 64 else if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) 32 else 16
 else if (builtin.cpu.arch == .aarch64)
     16 // NEON is 128-bit
 else
@@ -1297,6 +1297,13 @@ fn shuffleTeddy(table: Vec, indices: Vec) Vec {
     {
         unreachable;
     }
+    if (comptime VECTOR_WIDTH == 64) {
+        return asm volatile ("vpshufb %[indices], %[table], %[result]"
+            : [result] "=v" (-> Vec),
+            : [table] "v" (table),
+              [indices] "v" (indices),
+        );
+    }
     if (comptime VECTOR_WIDTH == 32) {
         return asm volatile ("vpshufb %[indices], %[table], %[result]"
             : [result] "=x" (-> Vec),
@@ -1983,7 +1990,7 @@ test "countLiteralLines fuses matching line and binary detection" {
 }
 
 test "ASCII word-dot candidate scan respects neighboring word bytes" {
-    const padding = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const padding = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const data = padding ++ " a!b --- x " ++ padding;
     const start = padding.len;
     const result = scanAsciiWordDotCandidate(data, start);
