@@ -519,6 +519,9 @@ pub const StreamingLineReader = struct {
             var search_pos: usize = 0;
             var counted_pos: usize = 0;
             var current_line = self.line_number + 1;
+            // Explicit files probe NULs only on matching lines; decide once per
+            // chunk whether any can exist instead of scanning every line.
+            var chunk_has_nul: ?bool = null;
 
             while (search_pos <= data.len) {
                 const match_result: matcher_mod.MatchResult = if (need_match_span)
@@ -535,18 +538,21 @@ pub const StreamingLineReader = struct {
 
                 // The matcher is configured for line-oriented searching, but
                 // derive exact line bounds only after it reports a candidate.
-                const line_start = if (std.mem.lastIndexOfScalar(u8, data[0..match_result.start], '\n')) |newline|
+                const line_start = if (simd.lastNewlineBefore(data, search_pos, match_result.start)) |newline|
                     newline + 1
                 else
-                    0;
+                    search_pos;
                 const line_end = if (match_result.end < data.len)
-                    match_result.end + (simd.findNewline(data[match_result.end..]) orelse (data.len - match_result.end))
+                    simd.nextNewline(data, match_result.end) orelse data.len
                 else
                     data.len;
 
                 // mmap-style explicit-file probing checks later binary data
                 // only when it occurs on a line that would otherwise match.
-                if (!self.binary_scan_all) {
+                if (!self.binary_scan_all and (chunk_has_nul orelse blk: {
+                    chunk_has_nul = simd.findByteValue(data, 0) != null;
+                    break :blk chunk_has_nul.?;
+                })) {
                     if (simd.findByteValue(data[line_start..line_end], 0)) |nul_offset| {
                         self.is_binary = true;
                         if (self.binary_byte_offset == null) {
@@ -564,7 +570,7 @@ pub const StreamingLineReader = struct {
                 }
 
                 if (track_line_numbers) {
-                    current_line += simd.countNewlines(data[counted_pos..line_start]);
+                    current_line += simd.countNewlinesRange(data, counted_pos, line_start);
                 }
                 found_any = true;
 

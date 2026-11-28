@@ -20,6 +20,45 @@ const Color = struct {
     const separator = "\x1b[36m"; // cyan for separators
 };
 
+const digit_pairs = blk: {
+    var table: [200]u8 = undefined;
+    for (0..100) |i| {
+        table[2 * i] = '0' + @as(u8, @intCast(i / 10));
+        table[2 * i + 1] = '0' + @as(u8, @intCast(i % 10));
+    }
+    break :blk table;
+};
+
+/// Decimal digits of `n` followed by ':' (no std.fmt machinery per line).
+fn formatLineNumber(buf: *[24]u8, n_in: usize) []const u8 {
+    var n = n_in;
+    var pos: usize = buf.len - 1;
+    buf[pos] = ':';
+    while (n >= 100) {
+        const r = n % 100;
+        n /= 100;
+        pos -= 2;
+        buf[pos..][0..2].* = digit_pairs[2 * r ..][0..2].*;
+    }
+    if (n >= 10) {
+        pos -= 2;
+        buf[pos..][0..2].* = digit_pairs[2 * n ..][0..2].*;
+    } else {
+        pos -= 1;
+        buf[pos] = '0' + @as(u8, @intCast(n));
+    }
+    return buf[pos..];
+}
+
+test "formatLineNumber" {
+    var buf: [24]u8 = undefined;
+    for ([_]usize{ 0, 7, 10, 99, 100, 101, 12345, 9999999 }) |n| {
+        var expect: [24]u8 = undefined;
+        const e = try std.fmt.bufPrint(&expect, "{d}:", .{n});
+        try std.testing.expectEqualStrings(e, formatLineNumber(&buf, n));
+    }
+}
+
 pub const Match = struct {
     file_path: []const u8,
     line_number: usize,
@@ -129,7 +168,8 @@ pub const FileBuffer = struct {
                         Color.reset,
                     });
                 } else {
-                    try writer.print("{d}:", .{match_data.line_number});
+                    var nb: [24]u8 = undefined;
+                    try writer.writeAll(formatLineNumber(&nb, match_data.line_number));
                 }
             }
 
@@ -137,7 +177,8 @@ pub const FileBuffer = struct {
             if (self.use_color and match_data.match_end <= match_data.line_content.len) {
                 try writeHighlightedLine(writer, match_data, pattern_matcher);
             } else {
-                try writer.print("{s}\n", .{match_data.line_content});
+                try writer.writeAll(match_data.line_content);
+                try writer.writeByte('\n');
             }
         } else {
             // Flat output format:
@@ -180,7 +221,8 @@ pub const FileBuffer = struct {
                         Color.reset,
                     });
                 } else {
-                    try writer.print("{d}:", .{match_data.line_number});
+                    var nb: [24]u8 = undefined;
+                    try writer.writeAll(formatLineNumber(&nb, match_data.line_number));
                 }
             }
 
@@ -188,7 +230,8 @@ pub const FileBuffer = struct {
             if (self.use_color and match_data.match_end <= match_data.line_content.len) {
                 try writeHighlightedLine(writer, match_data, pattern_matcher);
             } else {
-                try writer.print("{s}\n", .{match_data.line_content});
+                try writer.writeAll(match_data.line_content);
+                try writer.writeByte('\n');
             }
         }
     }
@@ -196,7 +239,8 @@ pub const FileBuffer = struct {
     fn writeHighlightedLine(writer: anytype, match_data: Match, pattern_matcher: ?*const matcher_mod.Matcher) !void {
         const initial = matcher_mod.MatchResult{ .start = match_data.match_start, .end = match_data.match_end };
         var current = firstNonEmptyMatch(match_data.line_content, initial, pattern_matcher) orelse {
-            try writer.print("{s}\n", .{match_data.line_content});
+            try writer.writeAll(match_data.line_content);
+                try writer.writeByte('\n');
             return;
         };
         var cursor = current.start;
@@ -359,7 +403,8 @@ pub const Output = struct {
                         Color.reset,
                     });
                 } else {
-                    try writer.print("{d}:", .{match_data.line_number});
+                    var nb: [24]u8 = undefined;
+                    try writer.writeAll(formatLineNumber(&nb, match_data.line_number));
                 }
             }
         } else {
@@ -373,7 +418,8 @@ pub const Output = struct {
                         Color.reset,
                     });
                 } else {
-                    try writer.print("{d}:", .{match_data.line_number});
+                    var nb: [24]u8 = undefined;
+                    try writer.writeAll(formatLineNumber(&nb, match_data.line_number));
                 }
             }
         }

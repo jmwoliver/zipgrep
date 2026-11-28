@@ -2449,3 +2449,88 @@ test "findByteSet matches scalar membership" {
         try std.testing.expectEqual(expect, findByteSet(&buf, start, &set));
     }
 }
+
+// ============================================================================
+// Short-span line bookkeeping. Dense output asks for the line around every
+// match: spans are often shorter than one vector, which would otherwise fall
+// into scalar tails. These helpers may read anywhere inside `buf`.
+// ============================================================================
+
+const LineMask = std.meta.Int(.unsigned, VECTOR_WIDTH);
+
+inline fn newlineMaskAt(buf: []const u8, at: usize) LineMask {
+    const v: Vec = buf[at..][0..VECTOR_WIDTH].*;
+    return @bitCast(v == @as(Vec, @splat('\n')));
+}
+
+/// Number of '\n' in buf[start..end].
+pub fn countNewlinesRange(buf: []const u8, start: usize, end: usize) usize {
+    if (end - start >= VECTOR_WIDTH or buf.len < VECTOR_WIDTH) return countNewlines(buf[start..end]);
+    if (end == start) return 0;
+    const span = end - start;
+    if (end >= VECTOR_WIDTH) {
+        // Vector ending at `end`; keep its last `span` lanes.
+        const m = newlineMaskAt(buf, end - VECTOR_WIDTH);
+        return @popCount(m >> @intCast(VECTOR_WIDTH - span));
+    }
+    // Vector starting at `start` (end < VECTOR_WIDTH <= buf.len).
+    const m = newlineMaskAt(buf, start) & ((@as(LineMask, 1) << @intCast(span)) - 1);
+    return @popCount(m);
+}
+
+/// Index of the last '\n' in buf[lower..pos], or null.
+pub fn lastNewlineBefore(buf: []const u8, lower: usize, pos: usize) ?usize {
+    var end = pos;
+    while (end > lower) {
+        if (end >= VECTOR_WIDTH and end - VECTOR_WIDTH >= lower) {
+            const m = newlineMaskAt(buf, end - VECTOR_WIDTH);
+            if (m != 0) return end - 1 - @clz(m);
+            end -= VECTOR_WIDTH;
+            continue;
+        }
+        while (end > lower) {
+            end -= 1;
+            if (buf[end] == '\n') return end;
+        }
+        return null;
+    }
+    return null;
+}
+
+/// Index of the first '\n' in buf[pos..], or null; fast for nearby newlines.
+pub fn nextNewline(buf: []const u8, pos: usize) ?usize {
+    if (pos + VECTOR_WIDTH <= buf.len) {
+        const m = newlineMaskAt(buf, pos);
+        if (m != 0) return pos + @ctz(m);
+        const rel = findNewline(buf[pos + VECTOR_WIDTH ..]) orelse return null;
+        return pos + VECTOR_WIDTH + rel;
+    }
+    const rel = findNewline(buf[pos..]) orelse return null;
+    return pos + rel;
+}
+
+test "short-span newline helpers agree with scalar" {
+    var prng = std.Random.DefaultPrng.init(11);
+    var buf: [400]u8 = undefined;
+    for (0..3000) |_| {
+        const len = prng.random().uintAtMost(usize, buf.len);
+        for (buf[0..len]) |*b| b.* = if (prng.random().int(u8) < 30) '\n' else 'x';
+        const data = buf[0..len];
+        const a = prng.random().uintAtMost(usize, len);
+        const b = a + prng.random().uintAtMost(usize, len - a);
+        var expect: usize = 0;
+        for (data[a..b]) |c| expect += @intFromBool(c == '\n');
+        try std.testing.expectEqual(expect, countNewlinesRange(data, a, b));
+        var last: ?usize = null;
+        for (data[a..b], a..) |c, i| if (c == '\n') {
+            last = i;
+        };
+        try std.testing.expectEqual(last, lastNewlineBefore(data, a, b));
+        var first: ?usize = null;
+        for (data[a..], a..) |c, i| if (c == '\n') {
+            first = i;
+            break;
+        };
+        try std.testing.expectEqual(first, nextNewline(data, a));
+    }
+}
