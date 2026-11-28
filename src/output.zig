@@ -1,7 +1,7 @@
 const std = @import("std");
 const main = @import("main.zig");
 const matcher_mod = @import("matcher.zig");
-const io = std.Io.Threaded.global_single_threaded.io();
+const sys = @import("sys.zig");
 
 // ANSI color codes
 const Color = struct {
@@ -69,6 +69,17 @@ pub const FileBuffer = struct {
 
     pub fn deinit(self: *FileBuffer) void {
         self.buffer.deinit(self.allocator);
+    }
+
+    /// Prepare for the next file, keeping a modest buffer for reuse.
+    pub fn reset(self: *FileBuffer) void {
+        if (self.buffer.capacity > 1024 * 1024) {
+            self.buffer.deinit(self.allocator);
+            self.buffer = .empty;
+        } else {
+            self.buffer.clearRetainingCapacity();
+        }
+        self.match_count = 0;
     }
 
     pub fn addMatch(self: *FileBuffer, match_data: Match) !void {
@@ -264,11 +275,11 @@ pub const FileBuffer = struct {
 pub const Output = struct {
     const DIRECT_BUFFER_SIZE = 64 * 1024;
 
-    file: std.Io.File,
+    fd: sys.fd_t,
     config: main.Config,
     total_count: std.atomic.Value(usize),
     matched: std.atomic.Value(bool),
-    mutex: std.Io.Mutex,
+    mutex: sys.Mutex,
     use_color: bool,
     use_heading: bool,
     show_line_numbers: bool,
@@ -277,8 +288,8 @@ pub const Output = struct {
     direct_len: usize,
     direct_first_written: bool,
 
-    pub fn init(file: std.Io.File, config: main.Config) Output {
-        const is_tty = file.isTty(io) catch false;
+    pub fn init(fd: sys.fd_t, config: main.Config) Output {
+        const is_tty = sys.isatty(fd);
 
         // Determine color mode based on config and TTY status
         const use_color = switch (config.color) {
@@ -296,11 +307,11 @@ pub const Output = struct {
         };
 
         return .{
-            .file = file,
+            .fd = fd,
             .config = config,
             .total_count = std.atomic.Value(usize).init(0),
             .matched = std.atomic.Value(bool).init(false),
-            .mutex = .init,
+            .mutex = .{},
             .use_color = use_color,
             .use_heading = use_heading,
             .show_line_numbers = config.showLineNumbers(is_tty),
@@ -422,13 +433,13 @@ pub const Output = struct {
         if (bytes.len == 0) return;
 
         if (!self.direct_first_written) {
-            try self.file.writeStreamingAll(io, bytes);
+            try sys.writeAll(self.fd, bytes);
             return;
         }
 
         if (bytes.len > self.direct_buffer.len) {
             try self.flushDirect();
-            try self.file.writeStreamingAll(io, bytes);
+            try sys.writeAll(self.fd, bytes);
             return;
         }
 
@@ -445,7 +456,7 @@ pub const Output = struct {
 
     pub fn flushDirect(self: *Output) !void {
         if (self.direct_len == 0) return;
-        try self.file.writeStreamingAll(io, self.direct_buffer[0..self.direct_len]);
+        try sys.writeAll(self.fd, self.direct_buffer[0..self.direct_len]);
         self.direct_len = 0;
     }
 
@@ -453,20 +464,20 @@ pub const Output = struct {
     pub fn flushFileBuffer(self: *Output, file_buf: *FileBuffer) !void {
         if (!file_buf.hasMatches()) return;
 
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         // Add separator between files (only in heading mode)
         const grouped = self.use_heading and !self.config.files_with_matches;
         if (grouped and self.needs_separator) {
-            try self.file.writeStreamingAll(io, "\n");
+            try sys.writeAll(self.fd, "\n");
         }
         if (grouped) {
             self.needs_separator = true;
         }
 
         // Write entire buffer in one go
-        try self.file.writeStreamingAll(io, file_buf.getBuffer());
+        try sys.writeAll(self.fd, file_buf.getBuffer());
         self.matched.store(true, .monotonic);
 
         // Update count
@@ -476,17 +487,17 @@ pub const Output = struct {
     }
 
     pub fn printFileCount(self: *Output, file_path: []const u8, count: usize) !void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
-        var buf: [4096]u8 = undefined;
-        var writer = self.file.writerStreaming(io, &buf);
+        var buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
 
         if (self.config.is_single_source) {
             // ripgrep does not color counts, even when color is forced.
-            try writer.interface.print("{d}\n", .{count});
+            try writer.print("{d}\n", .{count});
         } else if (self.use_color) {
-            try writer.interface.print("{s}{s}{s}{s}:{d}\n", .{
+            try writer.print("{s}{s}{s}{s}:{d}\n", .{
                 Color.reset,
                 Color.path,
                 file_path,
@@ -494,16 +505,16 @@ pub const Output = struct {
                 count,
             });
         } else {
-            try writer.interface.print("{s}:{d}\n", .{ file_path, count });
+            try writer.print("{s}:{d}\n", .{ file_path, count });
         }
-        try writer.interface.flush();
+        try sys.writeAll(self.fd, writer.buffered());
         _ = self.total_count.fetchAdd(count, .monotonic);
         if (count > 0) self.matched.store(true, .monotonic);
     }
 
     pub fn printBinaryMessage(self: *Output, file_path: []const u8, byte_offset: usize, quit: bool) !void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         var buf: [4096]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buf);
@@ -514,19 +525,17 @@ pub const Output = struct {
             if (!self.config.is_single_source) try writer.print("{s}: ", .{file_path});
             try writer.print("binary file matches (found \"\\0\" byte around offset {d})\n", .{byte_offset});
         }
-        try self.file.writeStreamingAll(io, writer.buffered());
+        try sys.writeAll(self.fd, writer.buffered());
         self.matched.store(true, .monotonic);
     }
 
     pub fn printTotalCount(self: *Output) !void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
-        var buf: [256]u8 = undefined;
-        var writer = self.file.writerStreaming(io, &buf);
+        var buf: [32]u8 = undefined;
         const count = self.total_count.load(.monotonic);
-        try writer.interface.print("{d}\n", .{count});
-        try writer.interface.flush();
+        try sys.writeAll(self.fd, try std.fmt.bufPrint(&buf, "{d}\n", .{count}));
     }
 
     pub fn hasMatches(self: *const Output) bool {

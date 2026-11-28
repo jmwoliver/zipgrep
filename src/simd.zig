@@ -318,6 +318,9 @@ const PairCache = struct {
 };
 
 threadlocal var exact_pair_cache: PairCache = .{};
+/// Haystacks at least this large (explicit files, mmap windows) choose the
+/// literal's fingerprint pair from a sample of their own bytes.
+const SAMPLE_MIN_HAYSTACK: usize = 1024 * 1024;
 threadlocal var folded_pair_cache: PairCache = .{};
 
 /// Begin a new input source. Sampled literal fingerprints remain valid for
@@ -588,11 +591,17 @@ pub fn findSubstringFrom(haystack: []const u8, needle: []const u8, start: usize)
     if (!cachedPairMatchesNeedle(exact_pair_cache, needle, false) or exact_pair_cache.needle_ptr != needle_ptr or
         exact_pair_cache.needle_len != needle.len)
     {
+        // Sampling costs a scalar pass over 4 KiB: free for a large source,
+        // but most of the work for a typical source file in a tree search.
+        // Small buffers use the static frequency table and the packed pair.
         exact_pair_cache = .{
             .valid = true,
             .needle_ptr = needle_ptr,
             .needle_len = needle.len,
-            .sampled = pickSampledRarePair(haystack, needle),
+            .sampled = if (haystack.len >= SAMPLE_MIN_HAYSTACK)
+                pickSampledRarePair(haystack, needle)
+            else
+                .{ .pair = pickRarePair(needle), .first_count = std.math.maxInt(u16) },
         };
     }
     const sampled = exact_pair_cache.sampled;
@@ -776,7 +785,10 @@ pub fn findSubstringFromIgnoreCase(haystack: []const u8, needle: []const u8, sta
             .valid = true,
             .needle_ptr = needle_ptr,
             .needle_len = needle.len,
-            .sampled = pickSampledRarePairIgnoreCase(haystack, needle),
+            .sampled = if (haystack.len >= SAMPLE_MIN_HAYSTACK)
+                pickSampledRarePairIgnoreCase(haystack, needle)
+            else
+                .{ .pair = pickRarePairImpl(needle, true), .first_count = std.math.maxInt(u16) },
         };
     }
     const sampled = folded_pair_cache.sampled;

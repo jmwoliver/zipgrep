@@ -1,5 +1,28 @@
 const std = @import("std");
+const sys = @import("sys.zig");
+/// Only referenced by tests (lazy analysis keeps std.Io out of release builds).
 const io = std.Io.Threaded.global_single_threaded.io();
+
+/// Read a whole (ignore) file relative to `dirfd`, capped at `limit` bytes.
+fn readFileAt(allocator: std.mem.Allocator, dirfd: sys.fd_t, path: []const u8, limit: usize) ![]u8 {
+    var zbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len > std.fs.max_path_bytes) return error.NameTooLong;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    const fd = try sys.openat(dirfd, @ptrCast(&zbuf), .file);
+    defer sys.close(fd);
+    var list: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer list.deinit(allocator);
+    try list.ensureTotalCapacity(allocator, 4096);
+    while (list.items.len < limit) {
+        if (list.unusedCapacitySlice().len == 0) try list.ensureUnusedCapacity(allocator, list.capacity);
+        const free = list.unusedCapacitySlice();
+        const n = try sys.read(fd, free[0..@min(free.len, limit - list.items.len)]);
+        if (n == 0) break;
+        list.items.len += n;
+    }
+    return list.toOwnedSlice(allocator);
+}
 
 /// A pattern from a gitignore file with its scope
 const Pattern = struct {
@@ -378,12 +401,7 @@ pub const GitignoreMatcher = struct {
     /// Load patterns from a gitignore file
     /// root_dir is the directory containing the .gitignore file
     pub fn loadFile(self: *GitignoreMatcher, path: []const u8, root_dir: []const u8) !void {
-        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-        defer file.close(io);
-
-        var read_buffer: [4096]u8 = undefined;
-        var file_reader = file.reader(io, &read_buffer);
-        const content = try file_reader.interface.allocRemaining(self.allocator, .limited(1024 * 1024));
+        const content = try readFileAt(self.allocator, sys.cwd, path, 1024 * 1024);
         defer self.allocator.free(content);
 
         var lines = std.mem.splitScalar(u8, content, '\n');
@@ -666,12 +684,16 @@ pub const GitignoreState = struct {
 
     /// Load patterns from a gitignore file
     pub fn loadFile(self: *GitignoreState, path: []const u8, root_dir: []const u8) !void {
-        const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch return;
-        defer file.close(io);
+        return self.loadFileAt(sys.cwd, path, root_dir);
+    }
 
-        var read_buffer: [4096]u8 = undefined;
-        var file_reader = file.reader(io, &read_buffer);
-        const content = try file_reader.interface.allocRemaining(self.allocator, .limited(1024 * 1024));
+    /// Load an ignore file opened relative to an already open directory.
+    /// A missing file is not an error.
+    pub fn loadFileAt(self: *GitignoreState, dirfd: sys.fd_t, path: []const u8, root_dir: []const u8) !void {
+        const content = readFileAt(self.allocator, dirfd, path, 1024 * 1024) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir, error.IsDir => return,
+            else => return err,
+        };
         defer self.allocator.free(content);
 
         var lines = std.mem.splitScalar(u8, content, '\n');
@@ -727,9 +749,17 @@ pub const GitignoreState = struct {
 /// Find the git repository root by walking up from the given path.
 /// Returns the path containing .git, or null if no .git directory is found.
 /// The returned path is allocated and must be freed by the caller.
+fn statPath(path: []const u8) ?sys.Stat {
+    var zbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+    if (path.len > std.fs.max_path_bytes) return null;
+    @memcpy(zbuf[0..path.len], path);
+    zbuf[path.len] = 0;
+    return sys.statAt(sys.cwd, @ptrCast(&zbuf), false) catch null;
+}
+
 pub fn findGitRoot(allocator: std.mem.Allocator, start_path: []const u8) ?[]const u8 {
     // Make path absolute if relative
-    const abs_path = std.Io.Dir.cwd().realPathFileAlloc(io, start_path, allocator) catch return null;
+    const abs_path = sys.realpathAlloc(allocator, start_path) catch return null;
     defer allocator.free(abs_path);
 
     var current: []const u8 = abs_path;
@@ -738,12 +768,12 @@ pub fn findGitRoot(allocator: std.mem.Allocator, start_path: []const u8) ?[]cons
         const git_path = std.fs.path.join(allocator, &.{ current, ".git" }) catch return null;
         defer allocator.free(git_path);
 
-        if (std.Io.Dir.cwd().statFile(io, git_path, .{})) |stat| {
+        if (statPath(git_path)) |stat| {
             // .git can be a directory (normal repo) or file (submodule/worktree)
             if (stat.kind == .directory or stat.kind == .file) {
                 return allocator.dupe(u8, current) catch null;
             }
-        } else |_| {}
+        }
 
         // Move to parent directory
         if (std.fs.path.dirname(current)) |parent| {
@@ -768,14 +798,14 @@ pub fn loadAncestorGitignores(
     allocator: std.mem.Allocator,
 ) void {
     // Make both paths absolute for comparison
-    const abs_git_root = std.Io.Dir.cwd().realPathFileAlloc(io, git_root, allocator) catch return;
+    const abs_git_root = sys.realpathAlloc(allocator, git_root) catch return;
     defer allocator.free(abs_git_root);
 
-    const abs_search_path = std.Io.Dir.cwd().realPathFileAlloc(io, search_path, allocator) catch return;
+    const abs_search_path = sys.realpathAlloc(allocator, search_path) catch return;
     defer allocator.free(abs_search_path);
 
     // Get absolute cwd for converting back to relative paths
-    const abs_cwd = std.Io.Dir.cwd().realPathFileAlloc(io, ".", allocator) catch return;
+    const abs_cwd = sys.realpathAlloc(allocator, ".") catch return;
     defer allocator.free(abs_cwd);
 
     // search_path should be under or equal to git_root
