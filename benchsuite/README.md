@@ -122,6 +122,32 @@ Corpora are downloaded to `~/.cache/zipgrep-bench/` by default.
 - `git` - for cloning Linux kernel
 - `rg` - `brew install ripgrep`
 
+## Comparison harness (README benchmarks)
+
+`compare.py` produces the tables in the top-level README. For each case it
+first requires identical output and exit status from every tool and ripgrep
+(sorted lines for recursive searches, exact bytes otherwise), then times
+randomized interleaved runs with output to `/dev/null`, reporting median wall
+time, user/sys CPU, peak RSS (GNU `time`) and, with `--strace`, syscall counts.
+
+Corpus layout (`--corpus DIR`, or `$ZG_CORPUS`):
+
+| Path | Contents |
+|------|----------|
+| `linux/` | `git clone --depth 1 https://github.com/BurntSushi/linux.git` |
+| `subtitles/en.512.txt` | first 512 MiB of OpenSubtitles 2018 `en.txt` (`head -c 536870912`) |
+| `subtitles/en.128.txt` | first 128 MiB of the same |
+
+```bash
+python3 benchsuite/compare.py --corpus ~/corpus --tool zg=./zig-out/bin/zg \
+  --ref /path/to/rg --time-ref --runs 9 --strace --json results.json
+# Compare two zipgrep builds (ripgrep stays the correctness reference):
+python3 benchsuite/compare.py --corpus ~/corpus --tool old=/path/zg-old \
+  --tool new=./zig-out/bin/zg --ref /path/to/rg --filter lnx_,sub_lit
+```
+
+Requires GNU `time` (`/usr/bin/time`) and, for `--strace`, `strace`.
+
 ## Correctness-gated investigation harness
 
 `investigate.py` is a separate, deterministic Python 3.9+ harness. It generates

@@ -1,7 +1,7 @@
 const std = @import("std");
 const main = @import("main.zig");
 const matcher_mod = @import("matcher.zig");
-const io = std.Io.Threaded.global_single_threaded.io();
+const sys = @import("sys.zig");
 
 // ANSI color codes
 const Color = struct {
@@ -19,6 +19,45 @@ const Color = struct {
     const match = "\x1b[0m\x1b[1m\x1b[31m"; // reset, then bold red for matches
     const separator = "\x1b[36m"; // cyan for separators
 };
+
+const digit_pairs = blk: {
+    var table: [200]u8 = undefined;
+    for (0..100) |i| {
+        table[2 * i] = '0' + @as(u8, @intCast(i / 10));
+        table[2 * i + 1] = '0' + @as(u8, @intCast(i % 10));
+    }
+    break :blk table;
+};
+
+/// Decimal digits of `n` followed by ':' (no std.fmt machinery per line).
+fn formatLineNumber(buf: *[24]u8, n_in: usize) []const u8 {
+    var n = n_in;
+    var pos: usize = buf.len - 1;
+    buf[pos] = ':';
+    while (n >= 100) {
+        const r = n % 100;
+        n /= 100;
+        pos -= 2;
+        buf[pos..][0..2].* = digit_pairs[2 * r ..][0..2].*;
+    }
+    if (n >= 10) {
+        pos -= 2;
+        buf[pos..][0..2].* = digit_pairs[2 * n ..][0..2].*;
+    } else {
+        pos -= 1;
+        buf[pos] = '0' + @as(u8, @intCast(n));
+    }
+    return buf[pos..];
+}
+
+test "formatLineNumber" {
+    var buf: [24]u8 = undefined;
+    for ([_]usize{ 0, 7, 10, 99, 100, 101, 12345, 9999999 }) |n| {
+        var expect: [24]u8 = undefined;
+        const e = try std.fmt.bufPrint(&expect, "{d}:", .{n});
+        try std.testing.expectEqualStrings(e, formatLineNumber(&buf, n));
+    }
+}
 
 pub const Match = struct {
     file_path: []const u8,
@@ -71,6 +110,17 @@ pub const FileBuffer = struct {
         self.buffer.deinit(self.allocator);
     }
 
+    /// Prepare for the next file, keeping a modest buffer for reuse.
+    pub fn reset(self: *FileBuffer) void {
+        if (self.buffer.capacity > 1024 * 1024) {
+            self.buffer.deinit(self.allocator);
+            self.buffer = .empty;
+        } else {
+            self.buffer.clearRetainingCapacity();
+        }
+        self.match_count = 0;
+    }
+
     pub fn addMatch(self: *FileBuffer, match_data: Match) !void {
         return self.addMatchWithMatcher(match_data, null);
     }
@@ -118,7 +168,8 @@ pub const FileBuffer = struct {
                         Color.reset,
                     });
                 } else {
-                    try writer.print("{d}:", .{match_data.line_number});
+                    var nb: [24]u8 = undefined;
+                    try writer.writeAll(formatLineNumber(&nb, match_data.line_number));
                 }
             }
 
@@ -126,7 +177,8 @@ pub const FileBuffer = struct {
             if (self.use_color and match_data.match_end <= match_data.line_content.len) {
                 try writeHighlightedLine(writer, match_data, pattern_matcher);
             } else {
-                try writer.print("{s}\n", .{match_data.line_content});
+                try writer.writeAll(match_data.line_content);
+                try writer.writeByte('\n');
             }
         } else {
             // Flat output format:
@@ -169,7 +221,8 @@ pub const FileBuffer = struct {
                         Color.reset,
                     });
                 } else {
-                    try writer.print("{d}:", .{match_data.line_number});
+                    var nb: [24]u8 = undefined;
+                    try writer.writeAll(formatLineNumber(&nb, match_data.line_number));
                 }
             }
 
@@ -177,7 +230,8 @@ pub const FileBuffer = struct {
             if (self.use_color and match_data.match_end <= match_data.line_content.len) {
                 try writeHighlightedLine(writer, match_data, pattern_matcher);
             } else {
-                try writer.print("{s}\n", .{match_data.line_content});
+                try writer.writeAll(match_data.line_content);
+                try writer.writeByte('\n');
             }
         }
     }
@@ -185,7 +239,8 @@ pub const FileBuffer = struct {
     fn writeHighlightedLine(writer: anytype, match_data: Match, pattern_matcher: ?*const matcher_mod.Matcher) !void {
         const initial = matcher_mod.MatchResult{ .start = match_data.match_start, .end = match_data.match_end };
         var current = firstNonEmptyMatch(match_data.line_content, initial, pattern_matcher) orelse {
-            try writer.print("{s}\n", .{match_data.line_content});
+            try writer.writeAll(match_data.line_content);
+                try writer.writeByte('\n');
             return;
         };
         var cursor = current.start;
@@ -264,11 +319,11 @@ pub const FileBuffer = struct {
 pub const Output = struct {
     const DIRECT_BUFFER_SIZE = 64 * 1024;
 
-    file: std.Io.File,
+    fd: sys.fd_t,
     config: main.Config,
     total_count: std.atomic.Value(usize),
     matched: std.atomic.Value(bool),
-    mutex: std.Io.Mutex,
+    mutex: sys.Mutex,
     use_color: bool,
     use_heading: bool,
     show_line_numbers: bool,
@@ -276,9 +331,17 @@ pub const Output = struct {
     direct_buffer: [DIRECT_BUFFER_SIZE]u8,
     direct_len: usize,
     direct_first_written: bool,
+    /// Pipes and files are block buffered (as in ripgrep): per-file results
+    /// are appended here under the mutex instead of one write(2) per file.
+    /// Terminals get each file's output immediately.
+    block_buffered: bool,
+    batch: [BATCH_SIZE]u8,
+    batch_len: usize,
 
-    pub fn init(file: std.Io.File, config: main.Config) Output {
-        const is_tty = file.isTty(io) catch false;
+    const BATCH_SIZE = 64 * 1024;
+
+    pub fn init(fd: sys.fd_t, config: main.Config) Output {
+        const is_tty = sys.isatty(fd);
 
         // Determine color mode based on config and TTY status
         const use_color = switch (config.color) {
@@ -296,11 +359,11 @@ pub const Output = struct {
         };
 
         return .{
-            .file = file,
+            .fd = fd,
             .config = config,
             .total_count = std.atomic.Value(usize).init(0),
             .matched = std.atomic.Value(bool).init(false),
-            .mutex = .init,
+            .mutex = .{},
             .use_color = use_color,
             .use_heading = use_heading,
             .show_line_numbers = config.showLineNumbers(is_tty),
@@ -308,6 +371,9 @@ pub const Output = struct {
             .direct_buffer = undefined,
             .direct_len = 0,
             .direct_first_written = false,
+            .block_buffered = !is_tty,
+            .batch = undefined,
+            .batch_len = 0,
         };
     }
 
@@ -348,7 +414,8 @@ pub const Output = struct {
                         Color.reset,
                     });
                 } else {
-                    try writer.print("{d}:", .{match_data.line_number});
+                    var nb: [24]u8 = undefined;
+                    try writer.writeAll(formatLineNumber(&nb, match_data.line_number));
                 }
             }
         } else {
@@ -362,7 +429,8 @@ pub const Output = struct {
                         Color.reset,
                     });
                 } else {
-                    try writer.print("{d}:", .{match_data.line_number});
+                    var nb: [24]u8 = undefined;
+                    try writer.writeAll(formatLineNumber(&nb, match_data.line_number));
                 }
             }
         }
@@ -422,13 +490,13 @@ pub const Output = struct {
         if (bytes.len == 0) return;
 
         if (!self.direct_first_written) {
-            try self.file.writeStreamingAll(io, bytes);
+            try sys.writeAll(self.fd, bytes);
             return;
         }
 
         if (bytes.len > self.direct_buffer.len) {
             try self.flushDirect();
-            try self.file.writeStreamingAll(io, bytes);
+            try sys.writeAll(self.fd, bytes);
             return;
         }
 
@@ -445,28 +513,53 @@ pub const Output = struct {
 
     pub fn flushDirect(self: *Output) !void {
         if (self.direct_len == 0) return;
-        try self.file.writeStreamingAll(io, self.direct_buffer[0..self.direct_len]);
+        try sys.writeAll(self.fd, self.direct_buffer[0..self.direct_len]);
         self.direct_len = 0;
+    }
+
+    /// Write per-file output; the caller holds the mutex.
+    fn emit(self: *Output, bytes: []const u8) !void {
+        if (!self.block_buffered) return sys.writeAll(self.fd, bytes);
+        if (self.batch_len + bytes.len > self.batch.len) {
+            try self.flushBatchLocked();
+            if (bytes.len > self.batch.len) return sys.writeAll(self.fd, bytes);
+        }
+        @memcpy(self.batch[self.batch_len..][0..bytes.len], bytes);
+        self.batch_len += bytes.len;
+    }
+
+    fn flushBatchLocked(self: *Output) !void {
+        if (self.batch_len == 0) return;
+        const len = self.batch_len;
+        self.batch_len = 0;
+        try sys.writeAll(self.fd, self.batch[0..len]);
+    }
+
+    /// Write any block-buffered output. Call once the search is complete.
+    pub fn finish(self: *Output) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.flushBatchLocked();
     }
 
     /// Flush a file buffer's contents to output - single lock for entire file
     pub fn flushFileBuffer(self: *Output, file_buf: *FileBuffer) !void {
         if (!file_buf.hasMatches()) return;
 
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         // Add separator between files (only in heading mode)
         const grouped = self.use_heading and !self.config.files_with_matches;
         if (grouped and self.needs_separator) {
-            try self.file.writeStreamingAll(io, "\n");
+            try self.emit("\n");
         }
         if (grouped) {
             self.needs_separator = true;
         }
 
         // Write entire buffer in one go
-        try self.file.writeStreamingAll(io, file_buf.getBuffer());
+        try self.emit(file_buf.getBuffer());
         self.matched.store(true, .monotonic);
 
         // Update count
@@ -476,17 +569,17 @@ pub const Output = struct {
     }
 
     pub fn printFileCount(self: *Output, file_path: []const u8, count: usize) !void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
-        var buf: [4096]u8 = undefined;
-        var writer = self.file.writerStreaming(io, &buf);
+        var buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
 
         if (self.config.is_single_source) {
             // ripgrep does not color counts, even when color is forced.
-            try writer.interface.print("{d}\n", .{count});
+            try writer.print("{d}\n", .{count});
         } else if (self.use_color) {
-            try writer.interface.print("{s}{s}{s}{s}:{d}\n", .{
+            try writer.print("{s}{s}{s}{s}:{d}\n", .{
                 Color.reset,
                 Color.path,
                 file_path,
@@ -494,16 +587,16 @@ pub const Output = struct {
                 count,
             });
         } else {
-            try writer.interface.print("{s}:{d}\n", .{ file_path, count });
+            try writer.print("{s}:{d}\n", .{ file_path, count });
         }
-        try writer.interface.flush();
+        try self.emit(writer.buffered());
         _ = self.total_count.fetchAdd(count, .monotonic);
         if (count > 0) self.matched.store(true, .monotonic);
     }
 
     pub fn printBinaryMessage(self: *Output, file_path: []const u8, byte_offset: usize, quit: bool) !void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
         var buf: [4096]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buf);
@@ -514,19 +607,17 @@ pub const Output = struct {
             if (!self.config.is_single_source) try writer.print("{s}: ", .{file_path});
             try writer.print("binary file matches (found \"\\0\" byte around offset {d})\n", .{byte_offset});
         }
-        try self.file.writeStreamingAll(io, writer.buffered());
+        try self.emit(writer.buffered());
         self.matched.store(true, .monotonic);
     }
 
     pub fn printTotalCount(self: *Output) !void {
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
+        self.mutex.lock();
+        defer self.mutex.unlock();
 
-        var buf: [256]u8 = undefined;
-        var writer = self.file.writerStreaming(io, &buf);
+        var buf: [32]u8 = undefined;
         const count = self.total_count.load(.monotonic);
-        try writer.interface.print("{d}\n", .{count});
-        try writer.interface.flush();
+        try self.emit(try std.fmt.bufPrint(&buf, "{d}\n", .{count}));
     }
 
     pub fn hasMatches(self: *const Output) bool {

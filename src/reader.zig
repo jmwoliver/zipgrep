@@ -3,7 +3,27 @@ const builtin = @import("builtin");
 const matcher_mod = @import("matcher.zig");
 const simd = @import("simd.zig");
 const aho_corasick = @import("aho_corasick.zig");
+const sys = @import("sys.zig");
+/// Only referenced by tests (lazy analysis keeps std.Io out of release builds).
 const io = std.Io.Threaded.global_single_threaded.io();
+
+/// A reusable read buffer owned by a worker thread. Readers borrow it for one
+/// file; growth for long lines replaces the slot's memory so it is reused too.
+pub const BufferSlot = struct {
+    allocator: std.mem.Allocator,
+    buf: []u8 = &.{},
+    initial_size: usize,
+
+    pub fn deinit(self: *BufferSlot) void {
+        if (self.buf.len > 0) self.allocator.free(self.buf);
+        self.buf = &.{};
+    }
+
+    fn acquire(self: *BufferSlot) ![]u8 {
+        if (self.buf.len == 0) self.buf = try self.allocator.alloc(u8, self.initial_size);
+        return self.buf;
+    }
+};
 
 /// Line iterator for processing file content line by line
 pub const LineIterator = struct {
@@ -172,9 +192,12 @@ test "LineIterator windows line endings" {
 /// - Bounded per-worker memory and predictable cache locality
 /// - Efficient OS read-ahead for sequential access
 pub const StreamingLineReader = struct {
-    file: std.Io.File,
+    fd: sys.fd_t,
     owns_file: bool,
     buffer: []u8,
+    slot: ?*BufferSlot = null,
+    /// A short read means EOF (regular file on a disk-backed filesystem).
+    short_read_eof: bool = false,
     mapped_data: ?[]align(std.heap.page_size_min) u8,
     mapped_advised_until: usize,
     allocator: std.mem.Allocator,
@@ -199,7 +222,8 @@ pub const StreamingLineReader = struct {
     // searching a mapping. Process and release it in bounded windows so RSS
     // does not grow with multi-gigabyte inputs as an unreclaimed mmap does.
     const MMAP_MIN_SIZE: usize = 1024 * 1024;
-    const MMAP_WINDOW_SIZE: usize = 8 * 1024 * 1024;
+    const MMAP_WINDOW_SIZE: usize = 512 * 1024;
+    const MMAP_RELEASE_BATCH: usize = 2 * 1024 * 1024;
 
     pub const Line = struct {
         content: []const u8,
@@ -219,71 +243,55 @@ pub const StreamingLineReader = struct {
     }
 
     pub fn initWithOptions(allocator: std.mem.Allocator, path: []const u8, binary_scan_all: bool, buffer_size: usize) !StreamingLineReader {
-        const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-        errdefer file.close(io);
-
-        if (!binary_scan_all and comptime builtin.os.tag != .windows) {
-            const stat = try file.stat(io);
-            if (stat.kind == .file and stat.size >= MMAP_MIN_SIZE and stat.size <= std.math.maxInt(usize)) {
-                const mapped = try std.posix.mmap(
-                    null,
-                    @intCast(stat.size),
-                    .{ .READ = true },
-                    .{ .TYPE = .PRIVATE },
-                    file.handle,
-                    0,
-                );
-
-                // Keep an initially detected explicit binary input on the
-                // writable streaming path so its binary offset is retained.
-                if (simd.findByteValue(mapped[0..@min(mapped.len, 64 * 1024)], 0) == null) {
-                    std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.SEQUENTIAL) catch {};
-                    return .{
-                        .file = file,
-                        .owns_file = true,
-                        .buffer = mapped,
-                        .mapped_data = mapped,
-                        .mapped_advised_until = 0,
-                        .allocator = allocator,
-                        .data_start = 0,
-                        .data_end = mapped.len,
-                        .line_number = 0,
-                        .eof_reached = true,
-                        .is_binary = false,
-                        .binary_scan_all = false,
-                        .binary_initial_checked = true,
-                        .binary_byte_offset = null,
-                        .buffer_byte_offset = 0,
-                    };
-                }
-                std.posix.munmap(mapped);
-            }
+        var zbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        if (path.len > std.fs.max_path_bytes) return error.NameTooLong;
+        @memcpy(zbuf[0..path.len], path);
+        zbuf[path.len] = 0;
+        const fd = try sys.openat(sys.cwd, @ptrCast(&zbuf), .file);
+        errdefer sys.close(fd);
+        if (!binary_scan_all) {
+            if (try tryMap(allocator, fd)) |mapped| return mapped;
         }
-
-        var result = try initFileWithBuffer(allocator, file, true, buffer_size);
+        var result = try initFileWithBuffer(allocator, fd, true, buffer_size);
         result.binary_scan_all = binary_scan_all;
         return result;
     }
 
-    /// Initialize a streaming reader around an existing file handle. When
-    /// `owns_file` is false, deinit leaves the handle open (used for stdin).
-    pub fn initFile(allocator: std.mem.Allocator, file: std.Io.File, owns_file: bool) !StreamingLineReader {
-        return initFileWithBuffer(allocator, file, owns_file, DEFAULT_BUFFER_SIZE);
+    /// Recursive search: borrow the worker's buffer for an already-open file.
+    pub fn initBorrowed(fd: sys.fd_t, slot: *BufferSlot, short_read_eof: bool) !StreamingLineReader {
+        const buffer = try slot.acquire();
+        var r = initState(slot.allocator, fd, true, buffer);
+        r.slot = slot;
+        r.binary_scan_all = true;
+        r.short_read_eof = short_read_eof;
+        return r;
     }
 
-    pub fn initFileWithBuffer(allocator: std.mem.Allocator, file: std.Io.File, owns_file: bool, buffer_size: usize) !StreamingLineReader {
-
-        // Hint to kernel that we'll read sequentially - improves prefetching
-        // This matches mmap's MADV_SEQUENTIAL behavior
-        if (@hasDecl(std.posix, "fadvise")) {
-            std.posix.fadvise(file.handle, 0, 0, std.posix.POSIX_FADV.SEQUENTIAL) catch {};
+    /// Explicit regular files can avoid the page-cache-to-userspace copy by
+    /// searching a mapping, processed and released in bounded windows.
+    fn tryMap(allocator: std.mem.Allocator, fd: sys.fd_t) !?StreamingLineReader {
+        if (comptime builtin.os.tag == .windows) return null;
+        const stat = try sys.fstat(fd);
+        if (stat.kind != .file or stat.size < MMAP_MIN_SIZE or stat.size > std.math.maxInt(usize)) return null;
+        const mapped = try std.posix.mmap(null, @intCast(stat.size), .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+        // Keep an initially detected explicit binary input on the
+        // writable streaming path so its binary offset is retained.
+        if (simd.findByteValue(mapped[0..@min(mapped.len, 64 * 1024)], 0) != null) {
+            std.posix.munmap(mapped);
+            return null;
         }
+        std.posix.madvise(mapped.ptr, mapped.len, std.posix.MADV.SEQUENTIAL) catch {};
+        var r = initState(allocator, fd, true, mapped);
+        r.mapped_data = mapped;
+        r.data_end = mapped.len;
+        r.eof_reached = true;
+        r.binary_initial_checked = true;
+        return r;
+    }
 
-        const buffer = try allocator.alloc(u8, buffer_size);
-        errdefer allocator.free(buffer);
-
+    fn initState(allocator: std.mem.Allocator, fd: sys.fd_t, owns_file: bool, buffer: []u8) StreamingLineReader {
         return .{
-            .file = file,
+            .fd = fd,
             .owns_file = owns_file,
             .buffer = buffer,
             .mapped_data = null,
@@ -301,13 +309,24 @@ pub const StreamingLineReader = struct {
         };
     }
 
+    /// Initialize a streaming reader around an existing descriptor. When
+    /// `owns_file` is false, deinit leaves it open (used for stdin).
+    pub fn initFile(allocator: std.mem.Allocator, fd: sys.fd_t, owns_file: bool) !StreamingLineReader {
+        return initFileWithBuffer(allocator, fd, owns_file, DEFAULT_BUFFER_SIZE);
+    }
+
+    pub fn initFileWithBuffer(allocator: std.mem.Allocator, fd: sys.fd_t, owns_file: bool, buffer_size: usize) !StreamingLineReader {
+        const buffer = try allocator.alloc(u8, buffer_size);
+        return initState(allocator, fd, owns_file, buffer);
+    }
+
     pub fn deinit(self: *StreamingLineReader) void {
         if (self.mapped_data) |mapped| {
             std.posix.munmap(mapped);
-        } else {
+        } else if (self.slot == null) {
             self.allocator.free(self.buffer);
         }
-        if (self.owns_file) self.file.close(io);
+        if (self.owns_file) sys.close(self.fd);
     }
 
     /// Check if this is a binary file (call after at least one next() call)
@@ -388,14 +407,13 @@ pub const StreamingLineReader = struct {
         if (self.data_end >= self.buffer.len) {
             const new_size = std.math.mul(usize, self.buffer.len, 2) catch return error.OutOfMemory;
             self.buffer = try self.allocator.realloc(self.buffer, new_size);
+            if (self.slot) |slot| slot.buf = self.buffer;
         }
 
         // Read more data into buffer
         const read_start = self.data_end;
-        const bytes_read = self.file.readStreaming(io, &.{self.buffer[self.data_end..]}) catch |err| switch (err) {
-            error.EndOfStream => 0,
-            else => return err,
-        };
+        const requested = self.buffer.len - self.data_end;
+        const bytes_read = try sys.read(self.fd, self.buffer[self.data_end..]);
 
         if (bytes_read == 0) {
             self.eof_reached = true;
@@ -403,6 +421,8 @@ pub const StreamingLineReader = struct {
         }
 
         self.data_end += bytes_read;
+        // Avoid the extra read(2) that would only return 0.
+        if (self.short_read_eof and bytes_read < requested) self.eof_reached = true;
 
         // Streamed and recursively discovered inputs probe every read. An
         // explicit regular file only probes the same initial 64 KiB used by a
@@ -500,6 +520,9 @@ pub const StreamingLineReader = struct {
             var search_pos: usize = 0;
             var counted_pos: usize = 0;
             var current_line = self.line_number + 1;
+            // Explicit files probe NULs only on matching lines; decide once per
+            // chunk whether any can exist instead of scanning every line.
+            var chunk_has_nul: ?bool = null;
 
             while (search_pos <= data.len) {
                 const match_result: matcher_mod.MatchResult = if (need_match_span)
@@ -516,18 +539,21 @@ pub const StreamingLineReader = struct {
 
                 // The matcher is configured for line-oriented searching, but
                 // derive exact line bounds only after it reports a candidate.
-                const line_start = if (std.mem.lastIndexOfScalar(u8, data[0..match_result.start], '\n')) |newline|
+                const line_start = if (simd.lastNewlineBefore(data, search_pos, match_result.start)) |newline|
                     newline + 1
                 else
-                    0;
+                    search_pos;
                 const line_end = if (match_result.end < data.len)
-                    match_result.end + (simd.findNewline(data[match_result.end..]) orelse (data.len - match_result.end))
+                    simd.nextNewline(data, match_result.end) orelse data.len
                 else
                     data.len;
 
                 // mmap-style explicit-file probing checks later binary data
                 // only when it occurs on a line that would otherwise match.
-                if (!self.binary_scan_all) {
+                if (!self.binary_scan_all and (chunk_has_nul orelse blk: {
+                    chunk_has_nul = simd.findByteValue(data, 0) != null;
+                    break :blk chunk_has_nul.?;
+                })) {
                     if (simd.findByteValue(data[line_start..line_end], 0)) |nul_offset| {
                         self.is_binary = true;
                         if (self.binary_byte_offset == null) {
@@ -545,7 +571,7 @@ pub const StreamingLineReader = struct {
                 }
 
                 if (track_line_numbers) {
-                    current_line += simd.countNewlines(data[counted_pos..line_start]);
+                    current_line += simd.countNewlinesRange(data, counted_pos, line_start);
                 }
                 found_any = true;
 
@@ -568,7 +594,10 @@ pub const StreamingLineReader = struct {
                 }
             }
 
-            if (track_line_numbers) {
+            // Line numbers only need to carry into a later chunk. The final
+            // chunk (the whole file for most sources) is never counted.
+            const final_chunk = self.eof_reached and self.data_start + process_len == self.data_end;
+            if (track_line_numbers and !final_chunk) {
                 self.line_number += simd.countNewlines(data);
                 if (self.eof_reached and data.len > 0 and data[data.len - 1] != '\n') {
                     self.line_number += 1;
@@ -657,7 +686,9 @@ pub const StreamingLineReader = struct {
         const mapped = self.mapped_data orelse return;
         const page_size = std.heap.pageSize();
         const drop_until = std.mem.alignBackward(usize, self.data_start, page_size);
-        if (drop_until <= self.mapped_advised_until) return;
+        // Windows are small for cache locality; release in larger batches to
+        // keep the madvise count low (RSS stays bounded by MMAP_RELEASE_BATCH).
+        if (drop_until < self.mapped_advised_until + MMAP_RELEASE_BATCH) return;
         const ptr: [*]align(std.heap.page_size_min) u8 = @alignCast(mapped.ptr + self.mapped_advised_until);
         std.posix.madvise(
             ptr,

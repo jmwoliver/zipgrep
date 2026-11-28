@@ -5,9 +5,8 @@ const reader = @import("reader.zig");
 const output = @import("output.zig");
 const gitignore = @import("gitignore.zig");
 const deque = @import("deque.zig");
-const aho_corasick = @import("aho_corasick.zig");
 const simd = @import("simd.zig");
-const io = std.Io.Threaded.global_single_threaded.io();
+const sys = @import("sys.zig");
 
 /// One immutable level in a directory's inherited ignore context. Nodes are
 /// shared by child jobs and may cross worker threads through work stealing.
@@ -43,56 +42,32 @@ const IgnoreNode = struct {
     }
 };
 
-/// A unit of work for the parallel walker. Files are first-class jobs so a
-/// single wide directory can use every search worker.
+/// A unit of work: a directory to list, or an explicitly named file.
+/// Files found while listing a directory are searched by the listing worker
+/// through the open directory descriptor (no job allocation, no path walk).
 pub const WorkItem = struct {
     const Kind = enum { directory, file };
 
     path: []const u8,
     depth: usize,
     kind: Kind,
-    binary_scan_all: bool,
     ignore_node: ?*IgnoreNode,
 
-    // The SMP allocator avoids one mmap/munmap pair per discovered file while
-    // remaining safe for producer/consumer allocation on different threads.
     const allocator = std.heap.smp_allocator;
 
     pub fn init(dir_path: []const u8, depth: usize) !*WorkItem {
-        return initDirectory(dir_path, depth, null);
+        return initKind(dir_path, depth, .directory, null);
     }
 
-    fn initDirectory(dir_path: []const u8, depth: usize, ignore_node: ?*IgnoreNode) !*WorkItem {
-        return initKind(dir_path, depth, .directory, true, ignore_node);
+    pub fn initFile(file_path: []const u8) !*WorkItem {
+        return initKind(file_path, 0, .file, null);
     }
 
-    pub fn initFile(file_path: []const u8, binary_scan_all: bool) !*WorkItem {
-        return initKind(file_path, 0, .file, binary_scan_all, null);
-    }
-
-    fn initOwnedFile(file_path: []u8, binary_scan_all: bool) !*WorkItem {
-        return initOwnedKind(file_path, 0, .file, binary_scan_all, null);
-    }
-
-    fn initOwnedDirectory(dir_path: []u8, depth: usize, ignore_node: ?*IgnoreNode) !*WorkItem {
-        return initOwnedKind(dir_path, depth, .directory, true, ignore_node);
-    }
-
-    fn initKind(path: []const u8, depth: usize, kind: Kind, binary_scan_all: bool, ignore_node: ?*IgnoreNode) !*WorkItem {
+    fn initKind(path: []const u8, depth: usize, kind: Kind, ignore_node: ?*IgnoreNode) !*WorkItem {
         const owned_path = try allocator.dupe(u8, path);
-        return initOwnedKind(owned_path, depth, kind, binary_scan_all, ignore_node);
-    }
-
-    fn initOwnedKind(owned_path: []u8, depth: usize, kind: Kind, binary_scan_all: bool, ignore_node: ?*IgnoreNode) !*WorkItem {
         errdefer allocator.free(owned_path);
         const item = try allocator.create(WorkItem);
-        item.* = .{
-            .path = owned_path,
-            .depth = depth,
-            .kind = kind,
-            .binary_scan_all = binary_scan_all,
-            .ignore_node = ignore_node,
-        };
+        item.* = .{ .path = owned_path, .depth = depth, .kind = kind, .ignore_node = ignore_node };
         if (ignore_node) |node| node.retain();
         return item;
     }
@@ -104,10 +79,69 @@ pub const WorkItem = struct {
     }
 };
 
-/// Minimal context passed to each worker thread - the arena is created on the thread's stack
-const WorkerContext = struct {
+/// A directory's searchable files, shared so idle workers can help with a
+/// large directory instead of waiting for its lister. Files are claimed with
+/// an atomic cursor; the directory descriptor lives until the last release.
+const FileBatch = struct {
+    ref_count: std.atomic.Value(u32),
+    next: std.atomic.Value(u32),
+    count: u32,
+    dirfd: sys.fd_t,
+    short_read_eof: bool,
+    dir_path: []u8,
+    /// NUL-terminated names, indexed by `offsets`.
+    names: []u8,
+    offsets: []u32,
+
+    const allocator = std.heap.smp_allocator;
+
+    fn retain(self: *FileBatch) void {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *FileBatch) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) != 1) return;
+        sys.close(self.dirfd);
+        allocator.free(self.dir_path);
+        allocator.free(self.names);
+        allocator.free(self.offsets);
+        allocator.destroy(self);
+    }
+
+    fn remaining(self: *const FileBatch) bool {
+        return self.next.load(.monotonic) < self.count;
+    }
+};
+
+/// Per-thread scratch state, reused across every directory and file.
+const Worker = struct {
     walker: *ParallelWalker,
-    worker_id: usize,
+    id: usize,
+    handle: deque.Worker(*WorkItem),
+    slot: reader.BufferSlot,
+    file_buf: output.FileBuffer,
+    /// Names of the current directory's entries, NUL-terminated.
+    names: std.ArrayListUnmanaged(u8) = .empty,
+    entries: std.ArrayListUnmanaged(Entry) = .empty,
+    path_buf: [std.fs.max_path_bytes + 1]u8 = undefined,
+    dents: [32 * 1024]u8 align(8) = undefined,
+
+    const Entry = struct { name_off: u32, name_len: u32, kind: sys.Kind, search: bool = false };
+
+    fn deinit(self: *Worker) void {
+        self.slot.deinit();
+        self.file_buf.deinit();
+        self.names.deinit(std.heap.smp_allocator);
+        self.entries.deinit(std.heap.smp_allocator);
+    }
+
+    fn name(self: *const Worker, e: Entry) []const u8 {
+        return self.names.items[e.name_off..][0..e.name_len];
+    }
+
+    fn nameZ(self: *const Worker, e: Entry) [*:0]const u8 {
+        return @ptrCast(self.names.items.ptr + e.name_off);
+    }
 };
 
 /// Parallel directory walker using work-stealing for load balancing
@@ -118,29 +152,32 @@ pub const ParallelWalker = struct {
     base_ignore_matcher: ?*const gitignore.GitignoreMatcher,
     out: *output.Output,
 
-    /// Number of worker threads
     num_threads: usize,
-
-    /// Per-thread work-stealing deques
-    deques: []?*deque.Deque(*WorkItem),
-
-    /// Worker threads
+    deques: []*deque.Deque(*WorkItem),
     threads: []std.Thread,
 
-    /// Termination signal
     done: std.atomic.Value(bool),
     cancelled: std.atomic.Value(bool),
+    /// Jobs queued or in progress; the walk ends when it drops to zero.
+    pending: std.atomic.Value(usize),
+    /// Futex word bumped whenever work is published or the walk ends.
+    epoch: std.atomic.Value(u32),
+    sleepers: std.atomic.Value(u32),
 
-    /// Count of active workers (for termination detection)
-    active_workers: std.atomic.Value(usize),
-
-    /// Count of workers that have finished initialization
-    initialized_workers: std.atomic.Value(usize),
-
-    /// Worker-side I/O/allocation errors are recorded and reported after join.
     had_error: std.atomic.Value(bool),
     broken_pipe: std.atomic.Value(bool),
-    error_mutex: std.Io.Mutex,
+    error_mutex: sys.Mutex,
+
+    /// File batches other workers may help with (see FileBatch).
+    batch_mutex: sys.Mutex = .{},
+    batches: [MAX_BATCHES]?*FileBatch = @splat(null),
+    batch_count: std.atomic.Value(u32) = .init(0),
+
+    const MAX_BATCHES = 64;
+    /// Directories with fewer searchable files are not worth sharing.
+    const MIN_SHARED_FILES = 4;
+    const READ_BUFFER_SIZE: usize = 256 * 1024;
+    const LIST_BUFFER_SIZE: usize = 64 * 1024;
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -154,26 +191,18 @@ pub const ParallelWalker = struct {
         const walker = try allocator.create(ParallelWalker);
         errdefer allocator.destroy(walker);
 
-        // Allocate arrays
-        const deques = try allocator.alloc(?*deque.Deque(*WorkItem), num_threads);
+        const deques = try allocator.alloc(*deque.Deque(*WorkItem), num_threads);
         errdefer allocator.free(deques);
-        @memset(deques, null);
-        errdefer {
-            for (deques) |d| {
-                if (d) |dq| dq.deinit();
-            }
+        var created: usize = 0;
+        errdefer for (deques[0..created]) |dq| dq.deinit();
+        for (0..num_threads) |i| {
+            // Queue internals grow on worker threads; use a concurrent allocator.
+            deques[i] = try deque.Deque(*WorkItem).init(std.heap.smp_allocator);
+            created += 1;
         }
 
         const threads = try allocator.alloc(std.Thread, num_threads);
         errdefer allocator.free(threads);
-
-        // Initialize deques
-        for (0..num_threads) |i| {
-            // Queue backing arrays grow independently on worker threads. The
-            // caller allocator is normally a non-thread-safe arena, so queue
-            // internals must use a shared concurrent allocator.
-            deques[i] = try deque.Deque(*WorkItem).init(std.heap.smp_allocator);
-        }
 
         walker.* = .{
             .allocator = allocator,
@@ -186,120 +215,93 @@ pub const ParallelWalker = struct {
             .threads = threads,
             .done = std.atomic.Value(bool).init(false),
             .cancelled = std.atomic.Value(bool).init(false),
-            .active_workers = std.atomic.Value(usize).init(num_threads),
-            .initialized_workers = std.atomic.Value(usize).init(0),
+            .pending = std.atomic.Value(usize).init(0),
+            .epoch = std.atomic.Value(u32).init(0),
+            .sleepers = std.atomic.Value(u32).init(0),
             .had_error = std.atomic.Value(bool).init(false),
             .broken_pipe = std.atomic.Value(bool).init(false),
-            .error_mutex = .init,
+            .error_mutex = .{},
         };
-
         return walker;
     }
 
     pub fn deinit(self: *ParallelWalker) void {
-        // Free any remaining work items in deques
-        for (self.deques) |maybe_dq| {
-            if (maybe_dq) |dq| {
-                var worker_handle = dq.worker();
-                while (worker_handle.pop()) |item| {
-                    item.deinit();
-                }
-                dq.deinit();
-            }
+        for (self.deques) |dq| {
+            var worker_handle = dq.worker();
+            while (worker_handle.pop()) |item| item.deinit();
+            dq.deinit();
         }
-
         self.allocator.free(self.deques);
         self.allocator.free(self.threads);
         self.allocator.destroy(self);
     }
 
+    fn statPath(path: []const u8) sys.Error!sys.Stat {
+        var zbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        if (path.len > std.fs.max_path_bytes) return error.NameTooLong;
+        @memcpy(zbuf[0..path.len], path);
+        zbuf[path.len] = 0;
+        return sys.statAt(sys.cwd, @ptrCast(&zbuf), false);
+    }
+
     /// Main entry point - walks all paths in parallel
     pub fn walk(self: *ParallelWalker) !void {
-        // Track if we need to process stdin (do it AFTER files)
         var has_stdin = false;
-
-        // Distribute initial paths to worker deques (round-robin)
         var work_count: usize = 0;
         for (self.config.paths, 0..) |_, input_index| {
             if (self.done.load(.acquire)) break;
             // The owner end of the deque is LIFO. Reverse initial insertion
             // for the one-worker path so explicit sources are searched in
-            // command-line order without changing the deque's semantics.
+            // command-line order.
             const path_index = if (self.num_threads == 1)
                 self.config.paths.len - input_index - 1
             else
                 input_index;
             const path = self.config.paths[path_index];
-            // Skip stdin - process after files
             if (std.mem.eql(u8, path, "-")) {
                 has_stdin = true;
                 continue;
             }
 
-            const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| {
+            const stat = statPath(path) catch |err| {
                 self.recordError(path, err);
                 continue;
             };
-            if (stat.kind == .directory) {
-                const work_item = try WorkItem.init(path, 0);
-                const target_deque = work_count % self.num_threads;
-
-                var worker_handle = self.deques[target_deque].?.worker();
-                worker_handle.push(work_item) catch |err| {
-                    work_item.deinit();
-                    return err;
-                };
-                work_count += 1;
-            } else {
-                if (gitignore.matchesGlobPatterns(path, false, self.config.glob_patterns)) {
-                    // Keep the common one-file path on the caller thread to
-                    // preserve sub-millisecond startup. Multiple explicit
-                    // files are stealable just like recursively found files.
-                    if (self.config.is_single_source) {
-                        try self.searchFile(path, std.heap.smp_allocator, false);
-                    } else {
-                        const work_item = try WorkItem.initFile(path, false);
-                        const target_deque = work_count % self.num_threads;
-                        var worker_handle = self.deques[target_deque].?.worker();
-                        worker_handle.push(work_item) catch |err| {
-                            work_item.deinit();
-                            return err;
-                        };
-                        work_count += 1;
-                    }
+            const item = if (stat.kind == .directory)
+                try WorkItem.init(path, 0)
+            else blk: {
+                if (!gitignore.matchesGlobPatterns(path, false, self.config.glob_patterns)) continue;
+                // Keep the common one-file path on the caller thread to
+                // preserve sub-millisecond startup.
+                if (self.config.is_single_source) {
+                    try self.searchFile(path);
+                    continue;
                 }
-            }
+                break :blk try WorkItem.initFile(path);
+            };
+            _ = self.pending.fetchAdd(1, .seq_cst);
+            var worker_handle = self.deques[work_count % self.num_threads].worker();
+            worker_handle.push(item) catch |err| {
+                item.deinit();
+                return err;
+            };
+            work_count += 1;
         }
 
-        // If no directories to process, skip to stdin
-        if (work_count == 0) {
-            // Process stdin last (after files) so output appears before blocking
-            if (has_stdin) {
-                try self.searchStdin();
-            }
-            if (self.had_error.load(.acquire)) return error.SearchFailed;
-            return;
-        }
-
-        if (self.num_threads == 1) {
-            // Avoid thread creation on explicit -j1 and sequential traversal.
-            self.workerThreadFn(0);
-        } else {
-            // Spawn worker threads - pass walker and worker_id directly
-            var spawned: usize = 0;
-            for (0..self.num_threads) |i| {
-                self.threads[i] = std.Thread.spawn(.{}, workerThreadFn, .{ self, i }) catch |err| {
-                    self.done.store(true, .release);
-                    self.initialized_workers.store(self.num_threads, .release);
-                    for (self.threads[0..spawned]) |thread| thread.join();
-                    return err;
-                };
-                spawned += 1;
-            }
-
-            // Wait for all workers to complete
-            for (self.threads) |thread| {
-                thread.join();
+        if (work_count > 0) {
+            if (self.num_threads == 1) {
+                self.workerThreadFn(0);
+            } else {
+                var spawned: usize = 0;
+                for (0..self.num_threads) |i| {
+                    self.threads[i] = std.Thread.spawn(.{ .stack_size = 1024 * 1024 }, workerThreadFn, .{ self, i }) catch |err| {
+                        self.finish();
+                        for (self.threads[0..spawned]) |thread| thread.join();
+                        return err;
+                    };
+                    spawned += 1;
+                }
+                for (self.threads) |thread| thread.join();
             }
         }
 
@@ -311,162 +313,107 @@ pub const ParallelWalker = struct {
         if (self.had_error.load(.acquire)) return error.SearchFailed;
     }
 
-    /// Worker thread function - creates its own arena allocator on the stack
-    /// Based on the Rust ignore crate pattern for efficient work-stealing
-    fn workerThreadFn(self: *ParallelWalker, worker_id: usize) void {
-        var worker_handle = self.deques[worker_id].?.worker();
+    /// End the walk and wake every sleeping worker.
+    fn finish(self: *ParallelWalker) void {
+        self.done.store(true, .seq_cst);
+        _ = self.epoch.fetchAdd(1, .seq_cst);
+        sys.futexWake(&self.epoch, std.math.maxInt(u32));
+    }
 
-        // Create thread-local arena allocator on this thread's stack
-        // This ensures proper alignment and thread-local memory management
-        var thread_arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-        defer thread_arena.deinit();
-
-        // Signal that this worker is initialized
-        _ = self.initialized_workers.fetchAdd(1, .release);
-
-        // Wait for all workers to initialize (prevents early termination)
-        while (self.initialized_workers.load(.acquire) < self.num_threads) {
-            std.atomic.spinLoopHint();
-        }
-        if (self.done.load(.acquire)) return;
-
-        var consecutive_empty: u32 = 0;
-
-        while (true) {
-            if (self.done.load(.acquire)) break;
-            // Try to get work - first from own deque, then steal
-            const work_item = worker_handle.pop() orelse self.trySteal(worker_id);
-
-            if (work_item) |item| {
-                // Got work - process it
-                consecutive_empty = 0;
-                switch (item.kind) {
-                    .directory => self.processDirectory(item, &worker_handle, thread_arena.allocator()),
-                    .file => {
-                        defer item.deinit();
-                        const buffer_allocator = if (item.binary_scan_all) thread_arena.allocator() else std.heap.smp_allocator;
-                        self.searchFile(item.path, buffer_allocator, item.binary_scan_all) catch |err| {
-                            self.recordError(item.path, err);
-                        };
-                    },
-                }
-
-                // Reset arena to reclaim memory after each directory
-                // This is safe because all allocations from processDirectory are
-                // temporary (paths, gitignore state) and not referenced after return.
-                // WorkItem uses page_allocator separately and is unaffected.
-                // Using .retain_capacity keeps backing pages to avoid syscall overhead.
-                _ = thread_arena.reset(.{ .retain_with_limit = 256 * 1024 });
-
-                continue;
-            }
-
-            // No work found - check if we should terminate or sleep
-            // This is the critical section where we need to be careful about atomics
-
-            // Check if already done
-            if (self.done.load(.acquire)) {
-                break;
-            }
-
-            // Adaptive spinning - spin more on first few empty cycles
-            const spin_iterations: usize = if (consecutive_empty < 4) 128 else 32;
-            var found_work = false;
-            for (0..spin_iterations) |_| {
-                std.atomic.spinLoopHint();
-                // Quick check if work appeared in our deque
-                if (!worker_handle.deque.isEmpty()) {
-                    found_work = true;
-                    break;
-                }
-            }
-            if (found_work) continue;
-
-            // Also check other deques before sleeping (quick scan)
-            for (self.deques) |maybe_dq| {
-                if (maybe_dq) |dq| {
-                    if (!dq.isEmpty()) {
-                        found_work = true;
-                        break;
-                    }
-                }
-            }
-            if (found_work) continue;
-
-            // No work after spinning - deactivate this worker
-            const prev_active = self.active_workers.fetchSub(1, .acq_rel);
-
-            if (prev_active == 1) {
-                // We were the last active worker - check if truly done
-                var any_work = false;
-                for (self.deques) |maybe_dq| {
-                    if (maybe_dq) |dq| {
-                        if (!dq.isEmpty()) {
-                            any_work = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (!any_work) {
-                    // Truly done - signal termination
-                    self.done.store(true, .release);
-                    break;
-                }
-
-                // Work exists - reactivate and continue
-                _ = self.active_workers.fetchAdd(1, .acq_rel);
-                consecutive_empty = 0;
-                continue;
-            }
-
-            // Stay deactivated and sleep until work appears or we're done
-            // This loop avoids atomic operations while idle
-            while (true) {
-                consecutive_empty = @min(consecutive_empty + 1, 20);
-                const sleep_ns: u64 = switch (consecutive_empty) {
-                    0...2 => 10_000, // 10µs - very responsive
-                    3...5 => 100_000, // 100µs
-                    6...10 => 500_000, // 500µs
-                    else => 2_000_000, // 2ms - save CPU when truly idle
-                };
-                io.sleep(.fromNanoseconds(sleep_ns), .awake) catch {};
-
-                // Check if done
-                if (self.done.load(.acquire)) {
-                    break;
-                }
-
-                // Check if work appeared in any deque
-                var has_work = false;
-                for (self.deques) |maybe_dq| {
-                    if (maybe_dq) |dq| {
-                        if (!dq.isEmpty()) {
-                            has_work = true;
-                            break;
-                        }
-                    }
-                }
-
-                if (has_work) {
-                    // Work available - reactivate and exit sleep loop
-                    _ = self.active_workers.fetchAdd(1, .acq_rel);
-                    consecutive_empty = 0;
-                    break;
-                }
-                // No work - stay deactivated and sleep again
-            }
+    fn publish(self: *ParallelWalker, w: *Worker, item: *WorkItem) void {
+        _ = self.pending.fetchAdd(1, .seq_cst);
+        w.handle.push(item) catch |err| {
+            self.recordError(item.path, err);
+            item.deinit();
+            self.completeJob();
+            return;
+        };
+        if (self.sleepers.load(.seq_cst) != 0) {
+            _ = self.epoch.fetchAdd(1, .seq_cst);
+            sys.futexWake(&self.epoch, 1);
         }
     }
 
-    /// Try to steal work from another worker's deque
+    fn completeJob(self: *ParallelWalker) void {
+        if (self.pending.fetchSub(1, .seq_cst) == 1) self.finish();
+    }
+
+    fn anyQueued(self: *ParallelWalker) bool {
+        for (self.deques) |dq| if (!dq.isEmpty()) return true;
+        return false;
+    }
+
+    fn workerThreadFn(self: *ParallelWalker, worker_id: usize) void {
+        const w = std.heap.smp_allocator.create(Worker) catch {
+            self.recordError("worker", error.OutOfMemory);
+            return;
+        };
+        defer std.heap.smp_allocator.destroy(w);
+        w.* = .{
+            .walker = self,
+            .id = worker_id,
+            .handle = self.deques[worker_id].worker(),
+            .slot = .{
+                .allocator = std.heap.smp_allocator,
+                .initial_size = if (self.config.files_with_matches) LIST_BUFFER_SIZE else READ_BUFFER_SIZE,
+            },
+            .file_buf = output.FileBuffer.initResolved(
+                std.heap.smp_allocator,
+                self.config,
+                self.out.colorEnabled(),
+                self.out.headingEnabled(),
+                self.out.lineNumbersEnabled(),
+            ),
+        };
+        defer w.deinit();
+
+        while (!self.done.load(.acquire)) {
+            if (w.handle.pop() orelse self.trySteal(worker_id)) |item| {
+                switch (item.kind) {
+                    .directory => self.processDirectory(w, item),
+                    .file => {
+                        self.searchFile(item.path) catch |err| self.recordError(item.path, err);
+                        item.deinit();
+                    },
+                }
+                self.completeJob();
+                continue;
+            }
+
+            if (self.batch_count.load(.acquire) != 0) {
+                if (self.claimBatch()) |batch| {
+                    self.consumeBatch(w, batch);
+                    batch.release();
+                    continue;
+                }
+            }
+
+            // Brief spin: work often appears within microseconds.
+            var found = false;
+            for (0..64) |_| {
+                std.atomic.spinLoopHint();
+                if (self.anyQueued() or self.done.load(.acquire)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (found) continue;
+
+            // Sleep until work is published or the walk ends. Registering as
+            // a sleeper before re-checking closes the lost-wakeup window.
+            const seen = self.epoch.load(.seq_cst);
+            _ = self.sleepers.fetchAdd(1, .seq_cst);
+            if (!self.anyQueued() and !self.done.load(.seq_cst) and !self.anyClaimable()) {
+                sys.futexWait(&self.epoch, seen, 10 * std.time.ns_per_ms);
+            }
+            _ = self.sleepers.fetchSub(1, .seq_cst);
+        }
+    }
+
     fn trySteal(self: *ParallelWalker, worker_id: usize) ?*WorkItem {
-        // Try stealing from other workers in round-robin order
         for (1..self.num_threads) |offset| {
             const target = (worker_id + offset) % self.num_threads;
-            var stealer = self.deques[target].?.stealer();
-
-            // Try a few times in case of contention
+            var stealer = self.deques[target].stealer();
             for (0..3) |_| {
                 switch (stealer.steal()) {
                     .success => |item| return item,
@@ -478,21 +425,56 @@ pub const ParallelWalker = struct {
         return null;
     }
 
-    /// Process a single directory
-    fn processDirectory(self: *ParallelWalker, work: *WorkItem, worker_handle: *deque.Worker(*WorkItem), alloc: std.mem.Allocator) void {
+    /// List one directory: queue subdirectories first so idle workers can
+    /// steal them, then search this directory's files through its descriptor.
+    fn processDirectory(self: *ParallelWalker, w: *Worker, work: *WorkItem) void {
         defer work.deinit();
-
-        // Check max depth
         if (self.config.max_depth) |max| {
             if (work.depth >= max) return;
         }
-
-        // Open directory
-        var dir = std.Io.Dir.cwd().openDir(io, work.path, .{ .iterate = true }) catch |err| {
+        if (work.path.len + 2 > w.path_buf.len) {
+            self.recordError(work.path, error.NameTooLong);
+            return;
+        }
+        @memcpy(w.path_buf[0..work.path.len], work.path);
+        w.path_buf[work.path.len] = 0;
+        const dirfd = sys.openat(sys.cwd, @ptrCast(&w.path_buf), .directory) catch |err| {
             self.recordError(work.path, err);
             return;
         };
-        defer dir.close(io);
+        var dir = sys.DirReader.init(dirfd, &w.dents);
+        defer dir.deinit();
+
+        // Snapshot the listing so the directory's own .gitignore (wherever it
+        // appears) applies to every entry, and is only opened if present.
+        const gpa = std.heap.smp_allocator;
+        w.names.clearRetainingCapacity();
+        w.entries.clearRetainingCapacity();
+        var has_gitignore = false;
+        while (true) {
+            const entry = (dir.next() catch |err| {
+                self.recordError(work.path, err);
+                break;
+            }) orelse break;
+            var kind = entry.kind;
+            if (entry.unknown) {
+                const nz = w.names.items.len;
+                w.names.appendSlice(gpa, entry.name) catch break;
+                w.names.append(gpa, 0) catch break;
+                const st = sys.statAt(dirfd, @ptrCast(w.names.items.ptr + nz), true) catch {
+                    w.names.items.len = nz;
+                    continue;
+                };
+                w.names.items.len = nz;
+                kind = st.kind;
+            }
+            if (kind != .file and kind != .directory) continue;
+            if (kind == .file and std.mem.eql(u8, entry.name, ".gitignore")) has_gitignore = true;
+            const off: u32 = @intCast(w.names.items.len);
+            w.names.appendSlice(gpa, entry.name) catch break;
+            w.names.append(gpa, 0) catch break;
+            w.entries.append(gpa, .{ .name_off = off, .name_len = @intCast(entry.name.len), .kind = kind }) catch break;
+        }
 
         // The root's .gitignore and its ancestors are already in the immutable
         // base matcher. Every child loads only its own local file and shares its
@@ -500,8 +482,7 @@ pub const ParallelWalker = struct {
         var effective_ignore = work.ignore_node;
         var local_node: ?*IgnoreNode = null;
         defer if (local_node) |node| node.release();
-
-        if (self.base_ignore_matcher != null and work.depth > 0) {
+        if (self.base_ignore_matcher != null and work.depth > 0 and has_gitignore) {
             var local_state = gitignore.GitignoreState.init(
                 std.heap.smp_allocator,
                 if (work.ignore_node == null) self.base_ignore_matcher else null,
@@ -509,14 +490,9 @@ pub const ParallelWalker = struct {
             local_state.parent = if (work.ignore_node) |node| &node.state else null;
             var state_moved = false;
             defer if (!state_moved) local_state.deinit();
-
-            const gitignore_path = std.fs.path.join(alloc, &.{ work.path, ".gitignore" }) catch null;
-            if (gitignore_path) |path| {
-                local_state.loadFile(path, work.path) catch |err| {
-                    self.recordError(path, err);
-                };
-            }
-
+            local_state.loadFileAt(dirfd, ".gitignore", work.path) catch |err| {
+                self.recordError(work.path, err);
+            };
             if (local_state.localPatternCount() > 0) {
                 local_node = IgnoreNode.create(local_state, work.ignore_node) catch |err| {
                     self.recordError(work.path, err);
@@ -527,115 +503,236 @@ pub const ParallelWalker = struct {
             }
         }
 
-        // Iterate directory entries
-        var iter = dir.iterate();
-        while (true) {
-            if (self.done.load(.acquire)) break;
-            const entry = (iter.next(io) catch |err| {
-                self.recordError(work.path, err);
-                break;
-            }) orelse break;
-            // Skip hidden files/dirs unless --hidden is set
-            if (!self.config.hidden and entry.name.len > 0 and entry.name[0] == '.') {
+        // Child paths are built in place after "<dir>/".
+        var prefix_len = work.path.len;
+        if (prefix_len == 0 or w.path_buf[prefix_len - 1] != '/') {
+            w.path_buf[prefix_len] = '/';
+            prefix_len += 1;
+        }
+
+        var any_files = false;
+        for (w.entries.items) |*e| {
+            if (self.done.load(.acquire)) return;
+            const entry_name = w.name(e.*);
+            const is_dir = e.kind == .directory;
+            if (is_dir and gitignore.GitignoreMatcher.isCommonIgnoredDir(entry_name)) continue;
+            if (prefix_len + entry_name.len >= w.path_buf.len) {
+                self.recordError(entry_name, error.NameTooLong);
                 continue;
             }
+            @memcpy(w.path_buf[prefix_len..][0..entry_name.len], entry_name);
+            const full_path = w.path_buf[0 .. prefix_len + entry_name.len];
 
-            // Skip common VCS directories
-            if (entry.kind == .directory and gitignore.GitignoreMatcher.isCommonIgnoredDir(entry.name)) {
-                continue;
-            }
+            // As in ripgrep, the hidden-file filter applies only when no
+            // ignore rule matched: `!.clang-format` whitelists a dotfile.
+            const is_hidden = entry_name.len > 0 and entry_name[0] == '.';
+            const ignore_match: ?bool = if (effective_ignore) |node|
+                node.state.matched(full_path, is_dir)
+            else if (self.base_ignore_matcher) |base|
+                base.matched(full_path, is_dir)
+            else
+                null;
+            const skip = if (ignore_match) |ignored| ignored else (is_hidden and !self.config.hidden);
+            if (skip) continue;
+            if (!gitignore.matchesGlobPatterns(full_path, is_dir, self.config.glob_patterns)) continue;
 
-            const full_path = std.fs.path.join(WorkItem.allocator, &.{ work.path, entry.name }) catch |err| {
-                self.recordError(work.path, err);
-                continue;
-            };
-            const is_dir = entry.kind == .directory;
-
-            // Check gitignore
-            if (effective_ignore) |node| {
-                if (node.state.isIgnored(full_path, is_dir)) {
-                    WorkItem.allocator.free(full_path);
+            if (is_dir) {
+                const child = WorkItem.initKind(full_path, work.depth + 1, .directory, effective_ignore) catch |err| {
+                    self.recordError(work.path, err);
                     continue;
-                }
-            } else if (self.base_ignore_matcher) |base| {
-                if (base.isIgnored(full_path, is_dir)) {
-                    WorkItem.allocator.free(full_path);
-                    continue;
-                }
+                };
+                self.publish(w, child);
+            } else {
+                e.search = true;
+                any_files = true;
             }
+        }
+        if (!any_files) return;
 
-            // Check glob patterns from -g/--glob flags
-            if (!gitignore.matchesGlobPatterns(full_path, is_dir, self.config.glob_patterns)) {
-                WorkItem.allocator.free(full_path);
-                continue;
+        const short_read_eof = sys.shortReadMeansEof(dirfd);
+        var file_count: u32 = 0;
+        for (w.entries.items) |e| file_count += @intFromBool(e.search);
+        if (self.num_threads > 1 and file_count >= MIN_SHARED_FILES) {
+            if (self.makeBatch(w, work.path, dirfd, short_read_eof, file_count)) |batch| {
+                dir.fd = -1; // the batch owns the descriptor now
+                self.registerBatch(batch);
+                self.consumeBatch(w, batch);
+                self.unregisterBatch(batch);
+                batch.release();
+                return;
             }
+        }
+        for (w.entries.items) |e| {
+            if (!e.search) continue;
+            if (self.done.load(.acquire)) return;
+            const entry_name = w.name(e);
+            @memcpy(w.path_buf[prefix_len..][0..entry_name.len], entry_name);
+            self.searchAt(w, dirfd, w.nameZ(e), w.path_buf[0 .. prefix_len + entry_name.len], short_read_eof);
+        }
+    }
 
-            switch (entry.kind) {
-                .file => {
-                    // Queue files individually so flat directories scale.
-                    const new_work = WorkItem.initOwnedFile(full_path, true) catch |err| {
-                        self.recordError(work.path, err);
-                        continue;
-                    };
-                    worker_handle.push(new_work) catch |err| {
-                        self.recordError(new_work.path, err);
-                        new_work.deinit();
-                    };
-                },
-                .directory => {
-                    // Push subdirectory to local deque
-                    const new_work = WorkItem.initOwnedDirectory(full_path, work.depth + 1, effective_ignore) catch |err| {
-                        self.recordError(work.path, err);
-                        continue;
-                    };
+    fn searchAt(self: *ParallelWalker, w: *Worker, dirfd: sys.fd_t, name_z: [*:0]const u8, full_path: []const u8, short_read_eof: bool) void {
+        const fd = sys.openat(dirfd, name_z, .file) catch |err| {
+            self.recordError(full_path, err);
+            return;
+        };
+        var stream = reader.StreamingLineReader.initBorrowed(fd, &w.slot, short_read_eof) catch |err| {
+            sys.close(fd);
+            self.recordError(full_path, err);
+            return;
+        };
+        defer stream.deinit();
+        self.searchStream(&stream, full_path, &w.file_buf) catch |err| self.recordError(full_path, err);
+    }
 
-                    worker_handle.push(new_work) catch |err| {
-                        self.recordError(new_work.path, err);
-                        new_work.deinit();
-                    };
-                },
-                else => {
-                    WorkItem.allocator.free(full_path);
-                },
+    fn makeBatch(self: *ParallelWalker, w: *Worker, dir_path: []const u8, dirfd: sys.fd_t, short_read_eof: bool, count: u32) ?*FileBatch {
+        _ = self;
+        const a = FileBatch.allocator;
+        var names_len: usize = 0;
+        for (w.entries.items) |e| if (e.search) {
+            names_len += e.name_len + 1;
+        };
+        const batch = a.create(FileBatch) catch return null;
+        const path = a.dupe(u8, dir_path) catch {
+            a.destroy(batch);
+            return null;
+        };
+        const names = a.alloc(u8, names_len) catch {
+            a.free(path);
+            a.destroy(batch);
+            return null;
+        };
+        const offsets = a.alloc(u32, count) catch {
+            a.free(names);
+            a.free(path);
+            a.destroy(batch);
+            return null;
+        };
+        var pos: usize = 0;
+        var i: usize = 0;
+        for (w.entries.items) |e| {
+            if (!e.search) continue;
+            offsets[i] = @intCast(pos);
+            @memcpy(names[pos..][0 .. e.name_len + 1], w.names.items[e.name_off..][0 .. e.name_len + 1]);
+            pos += e.name_len + 1;
+            i += 1;
+        }
+        batch.* = .{
+            .ref_count = .init(1),
+            .next = .init(0),
+            .count = count,
+            .dirfd = dirfd,
+            .short_read_eof = short_read_eof,
+            .dir_path = path,
+            .names = names,
+            .offsets = offsets,
+        };
+        return batch;
+    }
+
+    fn registerBatch(self: *ParallelWalker, batch: *FileBatch) void {
+        self.batch_mutex.lock();
+        defer self.batch_mutex.unlock();
+        for (&self.batches) |*slot| if (slot.* == null) {
+            batch.retain();
+            slot.* = batch;
+            _ = self.batch_count.fetchAdd(1, .release);
+            break;
+        };
+        if (self.sleepers.load(.seq_cst) != 0) {
+            _ = self.epoch.fetchAdd(1, .seq_cst);
+            sys.futexWake(&self.epoch, std.math.maxInt(u32));
+        }
+    }
+
+    fn unregisterBatch(self: *ParallelWalker, batch: *FileBatch) void {
+        self.batch_mutex.lock();
+        defer self.batch_mutex.unlock();
+        for (&self.batches) |*slot| if (slot.* == batch) {
+            slot.* = null;
+            _ = self.batch_count.fetchSub(1, .release);
+            batch.release();
+            break;
+        };
+    }
+
+    fn anyClaimable(self: *ParallelWalker) bool {
+        if (self.batch_count.load(.seq_cst) == 0) return false;
+        self.batch_mutex.lock();
+        defer self.batch_mutex.unlock();
+        for (self.batches) |maybe| if (maybe) |batch| {
+            if (batch.remaining()) return true;
+        };
+        return false;
+    }
+
+    fn claimBatch(self: *ParallelWalker) ?*FileBatch {
+        self.batch_mutex.lock();
+        defer self.batch_mutex.unlock();
+        for (self.batches) |maybe| if (maybe) |batch| {
+            if (batch.remaining()) {
+                batch.retain();
+                return batch;
             }
+        };
+        return null;
+    }
+
+    /// Search files of `batch` until none remain unclaimed.
+    fn consumeBatch(self: *ParallelWalker, w: *Worker, batch: *FileBatch) void {
+        var prefix_len = batch.dir_path.len;
+        @memcpy(w.path_buf[0..prefix_len], batch.dir_path);
+        if (prefix_len == 0 or w.path_buf[prefix_len - 1] != '/') {
+            w.path_buf[prefix_len] = '/';
+            prefix_len += 1;
+        }
+        while (!self.done.load(.acquire)) {
+            const i = batch.next.fetchAdd(1, .monotonic);
+            if (i >= batch.count) break;
+            const name_z: [*:0]const u8 = @ptrCast(batch.names.ptr + batch.offsets[i]);
+            const name = std.mem.span(name_z);
+            if (prefix_len + name.len >= w.path_buf.len) continue;
+            @memcpy(w.path_buf[prefix_len..][0..name.len], name);
+            self.searchAt(w, batch.dirfd, name_z, w.path_buf[0 .. prefix_len + name.len], batch.short_read_eof);
         }
     }
 
     fn recordError(self: *ParallelWalker, path: []const u8, err: anyerror) void {
         if (err == error.BrokenPipe) {
             self.broken_pipe.store(true, .release);
-            self.done.store(true, .release);
+            self.finish();
             return;
         }
         self.had_error.store(true, .release);
-        self.error_mutex.lockUncancelable(io);
-        defer self.error_mutex.unlock(io);
-        std.debug.print("zg: {s}: {s}\n", .{ path, @errorName(err) });
+        self.error_mutex.lock();
+        defer self.error_mutex.unlock();
+        main.eprint("zg: {s}: {s}\n", .{ path, @errorName(err) });
     }
 
     /// Search stdin for matches
     fn searchStdin(self: *ParallelWalker) !void {
-        const buffer_size: usize = if (self.config.files_with_matches) 64 * 1024 else 256 * 1024;
-        var stream = try reader.StreamingLineReader.initFileWithBuffer(std.heap.smp_allocator, std.Io.File.stdin(), false, buffer_size);
+        const buffer_size: usize = if (self.config.files_with_matches) LIST_BUFFER_SIZE else READ_BUFFER_SIZE;
+        var stream = try reader.StreamingLineReader.initFileWithBuffer(std.heap.smp_allocator, sys.stdin, false, buffer_size);
         defer stream.deinit();
-        try self.searchStream(&stream, "<stdin>");
+        simd.beginSource(true);
+        defer simd.beginSource(false);
+        try self.searchStream(&stream, "<stdin>", null);
     }
 
-    /// Search a single file for matches using streaming reader.
-    /// Uses memory proportional to the longest line, not the file size.
-    fn searchFile(self: *ParallelWalker, path: []const u8, buffer_allocator: std.mem.Allocator, binary_scan_all: bool) !void {
-        const buffer_size: usize = if (self.config.files_with_matches) 64 * 1024 else 256 * 1024;
-        var stream = try reader.StreamingLineReader.initWithOptions(buffer_allocator, path, binary_scan_all, buffer_size);
+    /// Search an explicitly named file (mmap allowed for large regular files).
+    fn searchFile(self: *ParallelWalker, path: []const u8) !void {
+        const buffer_size: usize = if (self.config.files_with_matches) LIST_BUFFER_SIZE else READ_BUFFER_SIZE;
+        var stream = try reader.StreamingLineReader.initWithOptions(std.heap.smp_allocator, path, false, buffer_size);
         defer stream.deinit();
-
-        try self.searchStream(&stream, path);
+        simd.beginSource(true);
+        defer simd.beginSource(false);
+        try self.searchStream(&stream, path, null);
     }
 
     /// Unified matching/output path for recursive files, explicit files and
     /// stdin. Keeping one implementation prevents mode-specific correctness
     /// and performance drift.
-    fn searchStream(self: *ParallelWalker, stream: *reader.StreamingLineReader, path: []const u8) !void {
-        simd.resetSubstringCaches();
+    fn searchStream(self: *ParallelWalker, stream: *reader.StreamingLineReader, path: []const u8, reusable: ?*output.FileBuffer) !void {
         if (self.config.quiet) {
             const QuietCallback = struct {
                 walker: *ParallelWalker,
@@ -710,14 +807,16 @@ pub const ParallelWalker = struct {
         // path prefix is added. Keep it out of the reset-only worker arena:
         // ArrayList growth there retains every superseded allocation until the
         // file finishes, causing large allocation and RSS spikes on dense data.
-        var file_buf = output.FileBuffer.initResolved(
+        var owned_buf = output.FileBuffer.initResolved(
             std.heap.smp_allocator,
             self.config,
             self.out.colorEnabled(),
             self.out.headingEnabled(),
             self.out.lineNumbersEnabled(),
         );
-        defer file_buf.deinit();
+        defer owned_buf.deinit();
+        const file_buf = reusable orelse &owned_buf;
+        file_buf.reset();
 
         const Callback = struct {
             file_buf: *output.FileBuffer,
@@ -744,7 +843,7 @@ pub const ParallelWalker = struct {
         };
 
         var callback = Callback{
-            .file_buf = &file_buf,
+            .file_buf = file_buf,
             .path = path,
             .files_with_matches = self.config.files_with_matches,
             .count_only = self.config.count_only,
@@ -764,7 +863,7 @@ pub const ParallelWalker = struct {
                 try self.out.printFileCount(path, file_buf.match_count);
             }
         } else {
-            try self.out.flushFileBuffer(&file_buf);
+            try self.out.flushFileBuffer(file_buf);
             if (found and !self.config.files_with_matches) {
                 if (stream.binaryByteOffset()) |offset| {
                     try self.out.printBinaryMessage(path, offset, stream.quitsOnBinary());
@@ -882,7 +981,7 @@ test "ParallelWalker: init and deinit" {
     var pattern_matcher = try matcher_mod.Matcher.init(allocator, "test", false, false);
     defer pattern_matcher.deinit();
 
-    const stdout = std.Io.File.stdout();
+    const stdout = sys.stdout;
     var out = output.Output.init(stdout, config);
 
     var walker = try ParallelWalker.init(allocator, config, &pattern_matcher, null, &out);
@@ -907,7 +1006,7 @@ test "ParallelWalker: with gitignore matcher" {
     defer ignore_matcher.deinit();
     try ignore_matcher.addPattern("*.log", ".");
 
-    const stdout = std.Io.File.stdout();
+    const stdout = sys.stdout;
     var out = output.Output.init(stdout, config);
 
     var walker = try ParallelWalker.init(allocator, config, &pattern_matcher, &ignore_matcher, &out);

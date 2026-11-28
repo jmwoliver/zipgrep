@@ -5,13 +5,40 @@ const builtin = @import("builtin");
 // AVX-512 here: wider vectors down-clock common server CPUs enough to reduce
 // end-to-end scan throughput.
 pub const VECTOR_WIDTH: usize = if (builtin.cpu.arch == .x86_64)
-    if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) 32 else 16
+    if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx512bw)) 64 else if (std.Target.x86.featureSetHas(builtin.cpu.features, .avx2)) 32 else 16
 else if (builtin.cpu.arch == .aarch64)
     16 // NEON is 128-bit
 else
     16;
 
 pub const Vec = @Vector(VECTOR_WIDTH, u8);
+
+/// -log2(p) * 8 of each byte, from a mix of English text and Linux source
+/// (higher = rarer). Used to estimate literal candidate rates.
+pub const byte_cost = [256]u8{
+    178, 178, 178, 178, 178, 178, 178, 178, 178, 48,  40,  178, 178, 178, 178, 178,
+    178, 178, 178, 178, 178, 178, 178, 178, 178, 178, 178, 178, 178, 178, 178, 178,
+    21,  75,  70,  73,  106, 94,  81,  60,  62,  62,  63,  90,  51,  58,  48,  71,
+    56,  60,  62,  66,  68,  68,  69,  71,  68,  70,  69,  56,  86,  67,  67,  70,
+    100, 54,  66,  60,  67,  64,  63,  71,  65,  51,  89,  86,  62,  66,  60,  61,
+    63,  103, 59,  56,  56,  70,  81,  71,  74,  80,  97,  73,  98,  73,  94,  43,
+    125, 33,  49,  41,  40,  31,  45,  47,  42,  35,  77,  56,  39,  46,  37,  35,
+    48,  80,  37,  37,  33,  44,  52,  52,  63,  50,  82,  81,  80,  81,  109, 178,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+};
+
+/// Estimated probability of `byte` at a haystack position.
+pub fn byteProb(byte: u8) f64 {
+    return std.math.exp2(-@as(f64, @floatFromInt(byte_cost[byte])) / 8.0);
+}
+
 pub const BoolVec = @Vector(VECTOR_WIDTH, bool);
 
 /// Find a single byte using SIMD
@@ -318,6 +345,11 @@ const PairCache = struct {
 };
 
 threadlocal var exact_pair_cache: PairCache = .{};
+/// Explicit files and stdin are single large sources: their literal
+/// fingerprint pair is chosen from a sample of their own bytes. Files found
+/// while walking a tree are typically small, so sampling each one would cost
+/// more than it saves; they use the static frequency table.
+threadlocal var sample_sources: bool = false;
 threadlocal var folded_pair_cache: PairCache = .{};
 
 /// Begin a new input source. Sampled literal fingerprints remain valid for
@@ -326,6 +358,13 @@ threadlocal var folded_pair_cache: PairCache = .{};
 pub fn resetSubstringCaches() void {
     exact_pair_cache.valid = false;
     folded_pair_cache.valid = false;
+}
+
+/// Begin searching one source on this thread; `sample` enables choosing
+/// fingerprints from the source's own bytes (see `sample_sources`).
+pub fn beginSource(sample: bool) void {
+    resetSubstringCaches();
+    sample_sources = sample;
 }
 
 fn cachedPairMatchesNeedle(cache: PairCache, needle: []const u8, comptime ignore_case: bool) bool {
@@ -588,11 +627,17 @@ pub fn findSubstringFrom(haystack: []const u8, needle: []const u8, start: usize)
     if (!cachedPairMatchesNeedle(exact_pair_cache, needle, false) or exact_pair_cache.needle_ptr != needle_ptr or
         exact_pair_cache.needle_len != needle.len)
     {
+        // Sampling costs a scalar pass over 4 KiB: free for a large source,
+        // but most of the work for a typical source file in a tree search.
+        // Small buffers use the static frequency table and the packed pair.
         exact_pair_cache = .{
             .valid = true,
             .needle_ptr = needle_ptr,
             .needle_len = needle.len,
-            .sampled = pickSampledRarePair(haystack, needle),
+            .sampled = if (sample_sources)
+                pickSampledRarePair(haystack, needle)
+            else
+                .{ .pair = pickRarePair(needle), .first_count = std.math.maxInt(u16) },
         };
     }
     const sampled = exact_pair_cache.sampled;
@@ -776,7 +821,10 @@ pub fn findSubstringFromIgnoreCase(haystack: []const u8, needle: []const u8, sta
             .valid = true,
             .needle_ptr = needle_ptr,
             .needle_len = needle.len,
-            .sampled = pickSampledRarePairIgnoreCase(haystack, needle),
+            .sampled = if (sample_sources)
+                pickSampledRarePairIgnoreCase(haystack, needle)
+            else
+                .{ .pair = pickRarePairImpl(needle, true), .first_count = std.math.maxInt(u16) },
         };
     }
     const sampled = folded_pair_cache.sampled;
@@ -1215,18 +1263,25 @@ pub fn prepareSmallLiteralPlan(patterns: []const []const u8, ignore_case: bool) 
         {
             plan.use_teddy = true;
             plan.teddy_offsets[0..2].* = plan.shared_pair_offsets;
-            var best_third_score: u64 = std.math.maxInt(u64);
+            // The third fingerprint (used adaptively, see TeddyAdapt) is the
+            // offset that most reduces the pair's estimated candidate rate.
+            var best_rate: f64 = std.math.inf(f64);
             for (0..min_pattern_len) |offset| {
                 if (offset == plan.shared_pair_offsets[0] or offset == plan.shared_pair_offsets[1]) continue;
-                var score: u64 = 0;
+                var rate: f64 = 0;
                 for (patterns) |pattern| {
-                    const first_freq = if (ignore_case) ignoreCaseByteFreq(pattern[plan.shared_pair_offsets[0]]) else BYTE_FREQ[pattern[plan.shared_pair_offsets[0]]];
-                    const second_freq = if (ignore_case) ignoreCaseByteFreq(pattern[plan.shared_pair_offsets[1]]) else BYTE_FREQ[pattern[plan.shared_pair_offsets[1]]];
-                    const third_freq = if (ignore_case) ignoreCaseByteFreq(pattern[offset]) else BYTE_FREQ[pattern[offset]];
-                    score += @as(u64, first_freq) * second_freq * third_freq;
+                    var prob: f64 = 1;
+                    for ([_]usize{ plan.shared_pair_offsets[0], plan.shared_pair_offsets[1], offset }) |o| {
+                        const b = pattern[o];
+                        prob *= if (ignore_case and std.ascii.isAlphabetic(b))
+                            byteProb(std.ascii.toLower(b)) + byteProb(std.ascii.toUpper(b))
+                        else
+                            byteProb(b);
+                    }
+                    rate += prob;
                 }
-                if (score < best_third_score) {
-                    best_third_score = score;
+                if (rate < best_rate) {
+                    best_rate = rate;
                     plan.teddy_offsets[2] = offset;
                 }
             }
@@ -1285,6 +1340,13 @@ fn shuffleTeddy(table: Vec, indices: Vec) Vec {
     {
         unreachable;
     }
+    if (comptime VECTOR_WIDTH == 64) {
+        return asm volatile ("vpshufb %[indices], %[table], %[result]"
+            : [result] "=v" (-> Vec),
+            : [table] "v" (table),
+              [indices] "v" (indices),
+        );
+    }
     if (comptime VECTOR_WIDTH == 32) {
         return asm volatile ("vpshufb %[indices], %[table], %[result]"
             : [result] "=x" (-> Vec),
@@ -1334,6 +1396,20 @@ fn teddyPatternEqual(
     return true;
 }
 
+/// Per-thread choice between two and three Teddy fingerprints. A third
+/// shuffle costs a little on every vector but can remove most candidates of
+/// a pair (kernel macros share prefixes such as `ERR_`, `CFG_`). Static
+/// byte tables mispredict this, so measure the pair's candidate rate.
+const TeddyAdapt = struct {
+    plan: ?*const SmallLiteralPlan = null,
+    scanned: usize = 0,
+    candidates: usize = 0,
+    three: bool = false,
+    decided: bool = false,
+};
+threadlocal var teddy_adapt: TeddyAdapt = .{};
+const TEDDY_TRIAL_BYTES: usize = 2 * 1024 * 1024;
+
 fn findAnyTeddy(
     haystack: []const u8,
     patterns: []const []const u8,
@@ -1342,16 +1418,49 @@ fn findAnyTeddy(
     comptime ignore_case: bool,
     comptime dot_is_wildcard: bool,
 ) ?MultiMatch {
+    // Case-insensitive search always uses three fingerprints.
+    if (ignore_case) return findAnyTeddyKernel(haystack, patterns, start, plan, true, dot_is_wildcard, true, null);
+    const adapt = &teddy_adapt;
+    if (adapt.plan != plan) adapt.* = .{ .plan = plan };
+    if (adapt.decided) {
+        return if (adapt.three)
+            findAnyTeddyKernel(haystack, patterns, start, plan, false, dot_is_wildcard, true, null)
+        else
+            findAnyTeddyKernel(haystack, patterns, start, plan, false, dot_is_wildcard, false, null);
+    }
+    var candidates: usize = 0;
+    const result = findAnyTeddyKernel(haystack, patterns, start, plan, false, dot_is_wildcard, false, &candidates);
+    adapt.scanned += (if (result) |m| m.start else haystack.len) -| start;
+    adapt.candidates += candidates;
+    if (adapt.scanned >= TEDDY_TRIAL_BYTES) {
+        adapt.decided = true;
+        // A third shuffle costs ~0.3-0.5 ns per vector; it pays once a pair
+        // yields more than about one candidate per KiB.
+        adapt.three = adapt.candidates * 1024 > adapt.scanned;
+    }
+    return result;
+}
+
+fn findAnyTeddyKernel(
+    haystack: []const u8,
+    patterns: []const []const u8,
+    start: usize,
+    plan: *const SmallLiteralPlan,
+    comptime ignore_case: bool,
+    comptime dot_is_wildcard: bool,
+    comptime three: bool,
+    candidate_count: ?*usize,
+) ?MultiMatch {
     const MaskType = std.meta.Int(.unsigned, VECTOR_WIDTH);
     const low_nibble: Vec = @splat(0x0f);
     const zero: Vec = @splat(0);
     const first_offset = plan.teddy_offsets[0];
     const second_offset = plan.teddy_offsets[1];
     const third_offset = plan.teddy_offsets[2];
-    const max_offset = if (ignore_case)
-        @max(first_offset, @max(second_offset, third_offset))
-    else
-        @max(first_offset, second_offset);
+    // All three fingerprints are used: a third byte is cheap next to
+    // verifying the extra candidates of a pair (e.g. 20K vs 0.5K per 29 MB
+    // of kernel source for a four-macro alternation).
+    const max_offset = if (three) @max(first_offset, @max(second_offset, third_offset)) else @max(first_offset, second_offset);
     var pos = start;
 
     while (pos + VECTOR_WIDTH + max_offset <= haystack.len) : (pos += VECTOR_WIDTH) {
@@ -1361,13 +1470,17 @@ fn findAnyTeddy(
             shuffleTeddy(plan.teddy_high[0], highNibbles(first, low_nibble));
         const second_members = shuffleTeddy(plan.teddy_low[1], second & low_nibble) &
             shuffleTeddy(plan.teddy_high[1], highNibbles(second, low_nibble));
-        const candidates = if (ignore_case) blk: {
+        const candidates = if (three) blk: {
             const third: Vec = haystack[pos + third_offset ..][0..VECTOR_WIDTH].*;
             const third_members = shuffleTeddy(plan.teddy_low[2], third & low_nibble) &
                 shuffleTeddy(plan.teddy_high[2], highNibbles(third, low_nibble));
             break :blk first_members & second_members & third_members;
         } else first_members & second_members;
         var lanes: MaskType = @bitCast(candidates != zero);
+        if (candidate_count) |cc| cc.* += @popCount(lanes);
+        if (lanes == 0) continue;
+        // Materialize per-lane pattern bits only for blocks with candidates
+        // (Zig 0.17 lowers this vector-to-array cast as a byte loop).
         const candidate_bytes: [VECTOR_WIDTH]u8 = @bitCast(candidates);
 
         while (lanes != 0) {
@@ -1396,9 +1509,15 @@ fn findAnyTeddy(
     }
 
     // Scalar tail also handles short haystacks and preserves pattern priority.
+    // Every pattern is at least max_offset + 1 bytes long, so the first
+    // fingerprint byte is a cheap reject before a full comparison.
     while (pos < haystack.len) : (pos += 1) {
         for (patterns, 0..) |pattern, pattern_idx| {
             if (pos + pattern.len > haystack.len) continue;
+            const fp = pattern[first_offset];
+            const hb = haystack[pos + first_offset];
+            const fp_ok = if (dot_is_wildcard and fp == '.') true else if (ignore_case) toLower(fp) == toLower(hb) else fp == hb;
+            if (!fp_ok) continue;
             if (teddyPatternEqual(
                 haystack[pos..][0..pattern.len],
                 pattern,
@@ -1971,7 +2090,7 @@ test "countLiteralLines fuses matching line and binary detection" {
 }
 
 test "ASCII word-dot candidate scan respects neighboring word bytes" {
-    const padding = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const padding = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const data = padding ++ " a!b --- x " ++ padding;
     const start = padding.len;
     const result = scanAsciiWordDotCandidate(data, start);
@@ -2242,5 +2361,179 @@ test "word lane classification agrees with ASCII predicate for every byte" {
         for (bytes, actual) |byte, is_word| {
             try std.testing.expectEqual(std.ascii.isAlphanumeric(byte) or byte == '_', is_word);
         }
+    }
+}
+
+// ============================================================================
+// Arbitrary byte-set scanning (Hyperscan's "Truffle"): two nibble-indexed
+// shuffles classify any 256-bit set without per-member comparisons.
+// ============================================================================
+
+pub const ByteSet = struct {
+    /// Lane n (per 16-byte lane): bit h set if byte (h << 4 | n) is a member, h < 8.
+    lo_table: Vec,
+    /// Same for bytes 0x80..0xFF (h - 8).
+    hi_table: Vec,
+    member: [256]bool,
+
+    pub fn init(member: *const [256]bool) ByteSet {
+        var lo: [VECTOR_WIDTH]u8 = [_]u8{0} ** VECTOR_WIDTH;
+        var hi: [VECTOR_WIDTH]u8 = [_]u8{0} ** VECTOR_WIDTH;
+        for (0..256) |b| {
+            if (!member[b]) continue;
+            const n = b & 0x0f;
+            const h: u3 = @intCast((b >> 4) & 7);
+            var lane = n;
+            while (lane < VECTOR_WIDTH) : (lane += 16) {
+                if (b < 0x80) lo[lane] |= @as(u8, 1) << h else hi[lane] |= @as(u8, 1) << h;
+            }
+        }
+        return .{ .lo_table = lo, .hi_table = hi, .member = member.* };
+    }
+};
+
+const truffle_bits: Vec = blk: {
+    var v: [VECTOR_WIDTH]u8 = undefined;
+    for (0..VECTOR_WIDTH) |i| v[i] = if (i % 16 < 8) @as(u8, 1) << @intCast(i % 16) else 0;
+    break :blk v;
+};
+
+inline fn truffleMask(set: *const ByteSet, chunk: Vec) std.meta.Int(.unsigned, VECTOR_WIDTH) {
+    const t1 = shuffleTeddy(set.lo_table, chunk);
+    const t2 = shuffleTeddy(set.hi_table, chunk ^ @as(Vec, @splat(0x80)));
+    const high: Vec = (chunk >> @as(@Vector(VECTOR_WIDTH, u3), @splat(4))) & @as(Vec, @splat(7));
+    const sel = shuffleTeddy(truffle_bits, high);
+    const hit: BoolVec = ((t1 | t2) & sel) != @as(Vec, @splat(0));
+    return @bitCast(hit);
+}
+
+/// First index >= start of a byte in `set`, or null.
+pub fn findByteSet(haystack: []const u8, start: usize, set: *const ByteSet) ?usize {
+    var pos = start;
+    if (comptime packed_shuffle_available) {
+        while (pos + 2 * VECTOR_WIDTH <= haystack.len) {
+            const m0 = truffleMask(set, haystack[pos..][0..VECTOR_WIDTH].*);
+            const m1 = truffleMask(set, haystack[pos + VECTOR_WIDTH ..][0..VECTOR_WIDTH].*);
+            if ((m0 | m1) != 0) {
+                if (m0 != 0) return pos + @ctz(m0);
+                return pos + VECTOR_WIDTH + @ctz(m1);
+            }
+            pos += 2 * VECTOR_WIDTH;
+        }
+        while (pos + VECTOR_WIDTH <= haystack.len) {
+            const m = truffleMask(set, haystack[pos..][0..VECTOR_WIDTH].*);
+            if (m != 0) return pos + @ctz(m);
+            pos += VECTOR_WIDTH;
+        }
+    }
+    while (pos < haystack.len) : (pos += 1) {
+        if (set.member[haystack[pos]]) return pos;
+    }
+    return null;
+}
+
+test "findByteSet matches scalar membership" {
+    var member = [_]bool{false} ** 256;
+    for ([_]u8{ '0', '5', '9', 0x80, 0xc3, 0xff, '\n', 0 }) |b| member[b] = true;
+    const set = ByteSet.init(&member);
+    var buf: [300]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(7);
+    for (0..2000) |_| {
+        for (&buf) |*b| {
+            b.* = prng.random().int(u8);
+            if (member[b.*] and prng.random().int(u8) < 250) b.* = 'a';
+        }
+        const start = prng.random().uintLessThan(usize, buf.len);
+        var expect: ?usize = null;
+        for (buf[start..], start..) |b, i| if (member[b]) {
+            expect = i;
+            break;
+        };
+        try std.testing.expectEqual(expect, findByteSet(&buf, start, &set));
+    }
+}
+
+// ============================================================================
+// Short-span line bookkeeping. Dense output asks for the line around every
+// match: spans are often shorter than one vector, which would otherwise fall
+// into scalar tails. These helpers may read anywhere inside `buf`.
+// ============================================================================
+
+const LineMask = std.meta.Int(.unsigned, VECTOR_WIDTH);
+
+inline fn newlineMaskAt(buf: []const u8, at: usize) LineMask {
+    const v: Vec = buf[at..][0..VECTOR_WIDTH].*;
+    return @bitCast(v == @as(Vec, @splat('\n')));
+}
+
+/// Number of '\n' in buf[start..end].
+pub fn countNewlinesRange(buf: []const u8, start: usize, end: usize) usize {
+    if (end - start >= VECTOR_WIDTH or buf.len < VECTOR_WIDTH) return countNewlines(buf[start..end]);
+    if (end == start) return 0;
+    const span = end - start;
+    if (end >= VECTOR_WIDTH) {
+        // Vector ending at `end`; keep its last `span` lanes.
+        const m = newlineMaskAt(buf, end - VECTOR_WIDTH);
+        return @popCount(m >> @intCast(VECTOR_WIDTH - span));
+    }
+    // Vector starting at `start` (end < VECTOR_WIDTH <= buf.len).
+    const m = newlineMaskAt(buf, start) & ((@as(LineMask, 1) << @intCast(span)) - 1);
+    return @popCount(m);
+}
+
+/// Index of the last '\n' in buf[lower..pos], or null.
+pub fn lastNewlineBefore(buf: []const u8, lower: usize, pos: usize) ?usize {
+    var end = pos;
+    while (end > lower) {
+        if (end >= VECTOR_WIDTH and end - VECTOR_WIDTH >= lower) {
+            const m = newlineMaskAt(buf, end - VECTOR_WIDTH);
+            if (m != 0) return end - 1 - @clz(m);
+            end -= VECTOR_WIDTH;
+            continue;
+        }
+        while (end > lower) {
+            end -= 1;
+            if (buf[end] == '\n') return end;
+        }
+        return null;
+    }
+    return null;
+}
+
+/// Index of the first '\n' in buf[pos..], or null; fast for nearby newlines.
+pub fn nextNewline(buf: []const u8, pos: usize) ?usize {
+    if (pos + VECTOR_WIDTH <= buf.len) {
+        const m = newlineMaskAt(buf, pos);
+        if (m != 0) return pos + @ctz(m);
+        const rel = findNewline(buf[pos + VECTOR_WIDTH ..]) orelse return null;
+        return pos + VECTOR_WIDTH + rel;
+    }
+    const rel = findNewline(buf[pos..]) orelse return null;
+    return pos + rel;
+}
+
+test "short-span newline helpers agree with scalar" {
+    var prng = std.Random.DefaultPrng.init(11);
+    var buf: [400]u8 = undefined;
+    for (0..3000) |_| {
+        const len = prng.random().uintAtMost(usize, buf.len);
+        for (buf[0..len]) |*b| b.* = if (prng.random().int(u8) < 30) '\n' else 'x';
+        const data = buf[0..len];
+        const a = prng.random().uintAtMost(usize, len);
+        const b = a + prng.random().uintAtMost(usize, len - a);
+        var expect: usize = 0;
+        for (data[a..b]) |c| expect += @intFromBool(c == '\n');
+        try std.testing.expectEqual(expect, countNewlinesRange(data, a, b));
+        var last: ?usize = null;
+        for (data[a..b], a..) |c, i| if (c == '\n') {
+            last = i;
+        };
+        try std.testing.expectEqual(last, lastNewlineBefore(data, a, b));
+        var first: ?usize = null;
+        for (data[a..], a..) |c, i| if (c == '\n') {
+            first = i;
+            break;
+        };
+        try std.testing.expectEqual(first, nextNewline(data, a));
     }
 }

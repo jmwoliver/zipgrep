@@ -5,7 +5,114 @@ const walker = @import("walker.zig");
 const gitignore = @import("gitignore.zig");
 const output = @import("output.zig");
 const matcher = @import("matcher.zig");
-const io = std.Io.Threaded.global_single_threaded.io();
+const sys = @import("sys.zig");
+
+/// Formatted write to stderr without std.Io (keeps its vtable out of the binary).
+pub fn eprint(comptime fmt: []const u8, args: anytype) void {
+    var buf: [4096]u8 = undefined;
+    const msg = std.fmt.bufPrint(&buf, fmt, args) catch buf[0..];
+    sys.writeAll(sys.stderr, msg) catch {};
+}
+
+/// Print panic messages without stack-trace machinery (DWARF parsing,
+/// unwinding and section decompression add ~150 KiB of code).
+pub const panic = struct {
+    pub fn call(msg: []const u8, ra: ?usize) noreturn {
+        @branchHint(.cold);
+        _ = ra;
+        sys.writeAll(sys.stderr, "zg: panic: ") catch {};
+        sys.writeAll(sys.stderr, msg) catch {};
+        sys.writeAll(sys.stderr, "\n") catch {};
+        @trap();
+    }
+    pub fn sentinelMismatch(expected: anytype, found: @TypeOf(expected)) noreturn {
+        _ = found;
+        call("sentinel mismatch", null);
+    }
+    pub fn unwrapError(err: anyerror) noreturn {
+        _ = &err;
+        call("attempt to unwrap error", null);
+    }
+    pub fn outOfBounds(index: usize, len: usize) noreturn {
+        _ = index;
+        _ = len;
+        call("index out of bounds", null);
+    }
+    pub fn startGreaterThanEnd(start: usize, end: usize) noreturn {
+        _ = start;
+        _ = end;
+        call("start index is larger than end index", null);
+    }
+    pub fn inactiveUnionField(active: anytype, accessed: @TypeOf(active)) noreturn {
+        _ = accessed;
+        call("access of inactive union field", null);
+    }
+    pub fn sliceCastLenRemainder(src_len: usize) noreturn {
+        _ = src_len;
+        call("slice length does not divide exactly into destination elements", null);
+    }
+    pub fn reachedUnreachable() noreturn {
+        call("reached unreachable code", null);
+    }
+    pub fn unwrapNull() noreturn {
+        call("attempt to use null value", null);
+    }
+    pub fn castToNull() noreturn {
+        call("cast causes pointer to be null", null);
+    }
+    pub fn incorrectAlignment() noreturn {
+        call("incorrect alignment", null);
+    }
+    pub fn invalidErrorCode() noreturn {
+        call("invalid error code", null);
+    }
+    pub fn integerOutOfBounds() noreturn {
+        call("integer does not fit in destination type", null);
+    }
+    pub fn integerOverflow() noreturn {
+        call("integer overflow", null);
+    }
+    pub fn shlOverflow() noreturn {
+        call("left shift overflowed bits", null);
+    }
+    pub fn shrOverflow() noreturn {
+        call("right shift overflowed bits", null);
+    }
+    pub fn divideByZero() noreturn {
+        call("division by zero", null);
+    }
+    pub fn exactDivisionRemainder() noreturn {
+        call("exact division produced remainder", null);
+    }
+    pub fn integerPartOutOfBounds() noreturn {
+        call("integer part of floating point value out of bounds", null);
+    }
+    pub fn corruptSwitch() noreturn {
+        call("switch on corrupt value", null);
+    }
+    pub fn shiftRhsTooBig() noreturn {
+        call("shift amount is greater than the type size", null);
+    }
+    pub fn invalidEnumValue() noreturn {
+        call("invalid enum value", null);
+    }
+    pub fn forLenMismatch() noreturn {
+        call("for loop over objects with non-equal lengths", null);
+    }
+    pub fn copyLenMismatch() noreturn {
+        call("source and destination arguments have non-equal lengths", null);
+    }
+    pub fn memcpyAlias() noreturn {
+        call("@memcpy arguments alias", null);
+    }
+    pub fn noreturnReturned() noreturn {
+        call("'noreturn' function returned", null);
+    }
+};
+pub const std_options: std.Options = .{
+    .enable_segfault_handler = false,
+    .allow_stack_tracing = false,
+};
 
 pub const ColorMode = enum { auto, always, never };
 pub const HeadingMode = enum { auto, always, never };
@@ -70,13 +177,13 @@ fn mainResult(process_args: std.process.Args) u8 {
         if (err == error.HelpRequested) {
             return 0;
         }
-        std.debug.print("zg: {s}\n", .{@errorName(err)});
+        eprint("zg: {s}\n", .{@errorName(err)});
         return 2;
     };
 
     const matched = run(allocator, config) catch |err| {
         if (err == error.BrokenPipe) return 0;
-        std.debug.print("zg: {s}\n", .{@errorName(err)});
+        eprint("zg: {s}\n", .{@errorName(err)});
         return 2;
     };
     return if (matched) 0 else 1;
@@ -100,8 +207,75 @@ fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !Conf
     return parseArgsFromSlice(allocator, args_list.items);
 }
 
+const short_flag_names: [256][2]u8 = blk: {
+    var table: [256][2]u8 = undefined;
+    for (&table, 0..) |*entry, c| entry.* = .{ '-', @intCast(c) };
+    break :blk table;
+};
+
+fn shortTakesValue(c: u8) bool {
+    return c == 'j' or c == 'd' or c == 'g';
+}
+
+fn longTakesValue(name: []const u8) bool {
+    const names = [_][]const u8{ "--threads", "--max-depth", "--color", "--glob" };
+    for (names) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+
+/// Rewrite ripgrep-style compact forms into one flag per argument:
+/// `-in` -> `-i -n`, `-j4` -> `-j 4`, `--threads=4` -> `--threads 4`.
+/// Values of value-taking flags and everything after `--` are left verbatim.
+fn normalizeArgs(allocator: std.mem.Allocator, args: []const []const u8) ![]const []const u8 {
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--")) {
+            try out.appendSlice(allocator, args[i..]);
+            break;
+        }
+        if (std.mem.startsWith(u8, arg, "--")) {
+            if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
+                try out.append(allocator, arg[0..eq]);
+                try out.append(allocator, arg[eq + 1 ..]);
+            } else {
+                try out.append(allocator, arg);
+                if (longTakesValue(arg) and i + 1 < args.len) {
+                    i += 1;
+                    try out.append(allocator, args[i]);
+                }
+            }
+            continue;
+        }
+        if (arg.len < 2 or arg[0] != '-') {
+            try out.append(allocator, arg);
+            continue;
+        }
+        // Short flag (cluster).
+        var k: usize = 1;
+        while (k < arg.len) : (k += 1) {
+            const c = arg[k];
+            try out.append(allocator, &short_flag_names[c]);
+            if (shortTakesValue(c)) {
+                if (k + 1 < arg.len) {
+                    try out.append(allocator, arg[k + 1 ..]);
+                } else if (i + 1 < args.len) {
+                    i += 1;
+                    try out.append(allocator, args[i]);
+                }
+                break;
+            }
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 /// Parse arguments from a slice of strings (testable version)
-pub fn parseArgsFromSlice(allocator: std.mem.Allocator, args: []const []const u8) !Config {
+pub fn parseArgsFromSlice(allocator: std.mem.Allocator, raw_args: []const []const u8) !Config {
+    const args = try normalizeArgs(allocator, raw_args);
+    defer allocator.free(args);
     var pattern: ?[]const u8 = null;
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
     defer paths.deinit(allocator);
@@ -215,8 +389,7 @@ pub fn parseArgsFromSlice(allocator: std.mem.Allocator, args: []const []const u8
 
     if (paths.items.len == 0) {
         // Auto-detect: if stdin is piped (not TTY), read from stdin; otherwise search current directory
-        const stdin = std.Io.File.stdin();
-        if (!(stdin.isTty(io) catch false)) {
+        if (!sys.isatty(sys.stdin)) {
             try paths.append(allocator, "-"); // stdin mode
         } else {
             try paths.append(allocator, "."); // current directory
@@ -232,7 +405,12 @@ pub fn parseArgsFromSlice(allocator: std.mem.Allocator, args: []const []const u8
     // Compute is_single_source once (avoid repeated stat calls in output formatting)
     config.is_single_source = config.paths.len == 1 and blk: {
         if (std.mem.eql(u8, config.paths[0], "-")) break :blk true;
-        const stat = std.Io.Dir.cwd().statFile(io, config.paths[0], .{}) catch break :blk true;
+        const path = config.paths[0];
+        var zbuf: [std.fs.max_path_bytes + 1]u8 = undefined;
+        if (path.len > std.fs.max_path_bytes) break :blk true;
+        @memcpy(zbuf[0..path.len], path);
+        zbuf[path.len] = 0;
+        const stat = sys.statAt(sys.cwd, @ptrCast(&zbuf), false) catch break :blk true;
         break :blk stat.kind != .directory;
     };
 
@@ -284,14 +462,14 @@ fn printHelp() void {
         \\    zg "pattern" - src/
         \\
     ;
-    std.debug.print("{s}", .{help});
+    sys.writeAll(sys.stderr, help) catch {};
 }
 
 fn run(allocator: std.mem.Allocator, config: Config) !bool {
     // With arena allocator, no need to free individual allocations
     // The arena handles bulk deallocation at the end
 
-    const stdout = std.Io.File.stdout();
+    const stdout = sys.stdout;
 
     // Create the pattern matcher
     // Quiet searches often stop at the first line: retain the cheap Unicode
@@ -319,7 +497,11 @@ fn run(allocator: std.mem.Allocator, config: Config) !bool {
     );
     defer w.deinit();
 
-    try w.walk();
+    // Flush block-buffered output even if some files failed.
+    const walked = w.walk();
+    const flushed = out.finish();
+    try walked;
+    try flushed;
     return out.hasMatches();
 }
 
@@ -675,6 +857,21 @@ test "parseArgs multiple -g flags" {
     try std.testing.expect(!config.glob_patterns[0].negated);
     try std.testing.expectEqualStrings("tests/", config.glob_patterns[1].pattern);
     try std.testing.expect(config.glob_patterns[1].negated);
+}
+
+test "parseArgs compact forms" {
+    const allocator = std.testing.allocator;
+    const args = [_][]const u8{ "-in", "-j2", "--max-depth=3", "-g!*.o", "pat" };
+    const config = try parseArgsFromSlice(allocator, &args);
+    defer allocator.free(config.paths);
+    defer allocator.free(config.glob_patterns);
+    try std.testing.expect(config.ignore_case);
+    try std.testing.expectEqual(@as(?bool, true), config.line_number);
+    try std.testing.expectEqual(@as(?usize, 2), config.num_threads);
+    try std.testing.expectEqual(@as(?usize, 3), config.max_depth);
+    try std.testing.expectEqualStrings("*.o", config.glob_patterns[0].pattern);
+    try std.testing.expect(config.glob_patterns[0].negated);
+    try std.testing.expectEqualStrings("pat", config.pattern);
 }
 
 test "parseArgs --glob long form" {

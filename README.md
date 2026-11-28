@@ -8,7 +8,7 @@ zipgrep recursively searches directories for a regex pattern while respecting `.
 
 - **Fast literal search** using SIMD-accelerated byte matching
 - **Multi-literal search** using packed SIMD fingerprints or Aho-Corasick
-- **Regex acceleration** using required-literal filters and bounded DFAs over a Thompson/Pike NFA
+- **Lazy-DFA regex engine** over a UTF-8 byte NFA, with literal prefilters chosen from the pattern; an ordered Pike VM recovers colored match spans
 - **Unicode-aware regexes** with scalar character classes, Unicode 16.0 Perl `\w`, and simple case folding
 - **Word boundary matching** with exact Unicode semantics via `-w`
 - **Parallel file searching** using a thread pool across multiple CPU cores
@@ -17,9 +17,9 @@ zipgrep recursively searches directories for a regex pattern while respecting `.
 - **NUL-based binary handling** with ripgrep-like recursive and explicit-file behavior
 - **Colorized output** - file paths, line numbers, and matches are highlighted
 - **Smart output formatting** - auto-detects TTY vs pipe for heading/color defaults
-- **Bounded I/O memory** using rolling stream buffers or reclaimable 8 MiB mmap windows
+- **Bounded I/O memory** using rolling stream buffers or cache-sized, reclaimable mmap windows
 - **Early termination** for `-q` and `-l`, including cross-worker cancellation
-- **Small binary** - about 4.5 MiB versus 5.2 MiB for the Linux musl ripgrep binary used below
+- **Small binary** - about 400 KB stripped, versus 3.8 MB for the ripgrep build used below
 
 ## Installation
 
@@ -161,8 +161,9 @@ For case-insensitive search, this checks **4 byte combinations** per position (u
 
 ### Architecture-Aware Vectorization
 
-zipgrep selects a practical SIMD width for each target:
-- **AVX2** (32 bytes) on x86_64 with AVX2 support
+zipgrep selects its SIMD width at compile time from the target CPU:
+- **AVX-512BW** (64 bytes) on x86_64 with AVX-512BW (e.g. Sapphire Rapids; ~20% faster literal scans than 32-byte vectors there)
+- **AVX2** (32 bytes) on other x86_64 with AVX2 support
 - **NEON** (16 bytes) on ARM64 (Apple Silicon, etc.)
 - **Fallback** (16 bytes) on other architectures
 
@@ -192,92 +193,117 @@ Structural analysis respects groups, alternatives, and optional repetitions, so 
 - Longer literals score higher (better filtering)
 - Rare characters (`_`, `Q`, `X`, `Z`, digits) score higher than common letters (`e`, `t`, `a`, ` `)
 
-Existence/count searches sample competing required literals per buffer. Sparse candidates retain SIMD filtering; dense count searches can use the DFA directly. Full-span output still uses ordered matching to preserve greedy and source-order semantics.
+For a single literal, the fingerprint byte pair is chosen from a sample of the input when searching one large source (an explicit file or stdin), and from a static frequency table for files found while walking a tree, where per-file sampling would cost more than it saves. Small literal sets use Teddy; each thread measures the two-byte fingerprint's candidate rate and adds a third fingerprint only when that pays off.
 
 ### Buffer-First Search
 
 Instead of processing files line-by-line, zipgrep searches the entire buffer for the pattern first, then only processes lines that contain matches:
 
-- **256 KiB rolling buffer**: Amortizes syscalls while keeping recursive-worker RSS low
-- **8 MiB mmap windows**: Explicit large files avoid copies, with processed pages released via `MADV_DONTNEED`
+- **256 KiB rolling buffer**: One reusable buffer per worker; a short read ends a file on disk-backed filesystems (checked once per directory), saving a `read` per file
+- **512 KiB mmap windows**: Explicit large files avoid copies; each window stays in L2 cache between the search and line-numbering passes, and processed pages are released via `MADV_DONTNEED` every 2 MiB
 - **SIMD newline counting**: Uses vectorized `@popCount` for fast line number calculation
 - **Complete-line retention**: Correctly handles matches and output across read boundaries, including arbitrarily long lines
 
 ### Regex Engine
 
-zipgrep implements a Thompson NFA-based regex engine with:
-- **Bitset state tracking**: No allocations during matching (256-state bitset)
-- **Ordered Pike execution**: Preserves leftmost-first alternation and greedy quantifier semantics
-- **Bounded DFA execution**: Accelerates compatible line and count searches, including beginning/end-of-line assertions, without unbounded state growth
-- **Bounded UTF-8 byte automata**: Explicit Unicode literals (including simple case-fold equivalents), small positive classes, and accompanying wildcards can avoid scalar-NFA execution; large or folded classes retain the scalar fallback
-- **Literal pre-filtering**: SIMD finds candidates before NFA evaluation
-- **Greedy pattern optimization**: For `.*SUFFIX` patterns, reduces O(n²) to O(n)
+Most modes only need to know which lines match (count, `-l`, `-q`, uncolored output). Those use a line engine in `src/linedfa.zig`, in the style of RE2 and Rust's `regex-automata`:
+- **AST → UTF-8 byte NFA**: Classes are codepoint range sets (simple case folding applied before negation) compiled into sparse byte tries, so Unicode `\w` is one NFA state per byte position
+- **Lazy DFA**: States are determinized on demand over byte equivalence classes, with premultiplied ids and one table load per byte; a bounded per-thread cache is cleared on overflow, falling back to the NFA engine if it thrashes
+- **Line anchors and `-w`**: `^`/`$` are resolved at newlines; for existence, `-w P` is `(?:^|\W)P(?:$|\W)`
+- **Prefilters**: The required literal set with the lowest estimated candidate rate drives memmem, case-folded memmem, Teddy or Aho-Corasick; only candidate lines are run through the DFA
+- **Start-state acceleration**: When the bytes that leave the start state are rare, a two-shuffle SIMD byte-set scan (Hyperscan's "Truffle") skips ahead
+
+Colored output needs exact spans. The Thompson/Pike engine in `src/regex.zig` recovers them with leftmost-first alternation and greedy quantifier semantics, and runs only on lines the line engine selected.
 
 Supported syntax includes `.`, `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, grouping, alternation, `^`, `$`, Unicode literals and class ranges, negated classes, `\d`/`\D`, `\s`/`\S`, `\w`/`\W`, escaped metacharacters, and `\t`/`\r`. Search remains line-oriented, so patterns containing a literal newline or `\n` are rejected.
 
 ### Parallelism
 
 zipgrep uses parallel directory traversal with work stealing:
-- **Parallel traversal**: Directory walking and file searching happen concurrently
-- **Safe work stealing**: Owner-LIFO/stealer-FIFO deques use synchronized claims so an owning work item can never be processed twice
+- **Parallel traversal**: Each directory is listed once with `getdents64`; subdirectories are queued for stealing, then its files are searched through the open directory descriptor
+- **Shared large directories**: A directory's file list can be claimed file-by-file by idle workers, so one large directory does not leave other cores idle
+- **Safe work stealing**: Owner-LIFO/stealer-FIFO deques use synchronized claims so an owning work item can never be processed twice; idle workers sleep on a futex
 - **Configurable**: Use `-j N` to control thread count (automatic mode uses up to 8 CPU cores)
-- **Batched output**: Each file is emitted under one output lock; explicit `-j 1` inputs retain command-line order
+- **Batched output**: Each file is emitted under one output lock; output to pipes and files is block buffered (terminals get each file immediately); explicit `-j 1` inputs retain command-line order
 
 ### File I/O Strategy
 
 | Scenario | Strategy |
 |----------|----------|
-| Explicit regular file ≥1 MiB | mmap, processed in 8 MiB windows with page reclamation |
-| Recursive/small file | Streaming with a 256 KiB rolling buffer |
+| Explicit regular file ≥1 MiB | mmap, processed in 512 KiB windows with page reclamation |
+| Recursive/small file | `openat` relative to the directory, streamed through the worker's 256 KiB buffer |
 | stdin | Streaming with a 256 KiB rolling buffer |
 | Pathological long line | Rolling buffer grows only to the longest retained line |
 
 ## Benchmarks
 
-Warm-cache medians below compare a `ReleaseFast` build with ripgrep 15.2.0 invoked using `--no-config`. They were measured on an 8-vCPU Intel Xeon Linux orb in August 2026. Results are workload- and hardware-dependent; they are evidence for these corpora, not a claim that any implementation wins universally.
+Warm-cache medians of 9 runs (15 for `-c .`) comparing a `ReleaseFast` build (native CPU) with ripgrep 16.0.0 (`3e85c6c`, `--profile release-lto`, `-C target-cpu=native`) invoked with `--no-config`. Measured in November 2026 on a 4-vCPU Intel Xeon (Sapphire Rapids, AVX-512) KVM guest with 16 GB RAM, using both tools' default thread counts (4). Results are workload- and hardware-dependent; they are evidence for these corpora, not a claim that either tool wins universally.
 
-These tables record historical focused measurements. Their raw samples and exact corpus snapshots are not committed, so treat the figures as reported results rather than independently reproducible artifacts. For new correctness-gated measurements of count, quiet, list, stdin, pipes, color, RSS, and source-tree searches, use the deterministic [investigation harness](benchsuite/README.md#correctness-gated-investigation-harness).
+Every case was first checked for identical output and exit status (sorted lines for recursive searches, exact bytes otherwise) before it was timed. Output goes to `/dev/null`. Reproduce with [`benchsuite/compare.py`](benchsuite/compare.py):
+
+```bash
+python3 benchsuite/compare.py --corpus /path/to/corpus --tool zg=./zig-out/bin/zg \
+  --ref /path/to/rg --time-ref --runs 9 --strace
+```
 
 ### 512 MiB English subtitle file
 
+First 512 MiB of the OpenSubtitles 2018 English corpus (`*` = first 128 MiB).
+
 | Mode and pattern | zg | rg | zg / rg |
 |------------------|---:|---:|--------:|
-| count `Sherlock` | 105.0 ms | 113.0 ms | **0.93** |
-| count absent literal | 93.3 ms | 106.8 ms | **0.87** |
-| count `.` | 607.1 ms | 1294.2 ms | **0.47** |
-| count `-w .` | 646.0 ms | 1541.9 ms | **0.42** |
-| count `[^abc]+` | 640.9 ms | 1956.7 ms | **0.33** |
-| count <code>-i 'Sherlock&#124;John'</code> | 117.0 ms | 205.5 ms | **0.57** |
-| sparse matching output | 116.5 ms | 125.1 ms | **0.93** |
-| dense matching output | 1096.7 ms | 1983.4 ms | **0.55** |
-| quiet, early match | 0.5 ms | 1.8 ms | **0.26** |
-| quiet, absent match | 103.9 ms | 129.6 ms | **0.80** |
-| stdin count `Sherlock` | 111.6 ms | 120.8 ms | **0.92** |
+| count `Sherlock Holmes` | 59.8 ms | 84.9 ms | **0.70** |
+| count absent literal | 54.8 ms | 84.1 ms | **0.65** |
+| quiet, absent literal | 54.5 ms | 83.9 ms | **0.65** |
+| `-n Sherlock Holmes` | 71.8 ms | 130.4 ms | **0.55** |
+| `-n -i Sherlock Holmes` | 94.2 ms | 172.2 ms | **0.55** |
+| `-n -w Sherlock Holmes` | 70.8 ms | 133.1 ms | **0.53** |
+| `-n` 5-name alternation | 112.7 ms | 163.4 ms | **0.69** |
+| `-n -i` 5-name alternation | 144.9 ms | 248.0 ms | **0.58** |
+| `-n '\w+\s+Holmes\s+\w+'` | 72.2 ms | 132.7 ms | **0.54** |
+| `-n '\w{5}\s+\w{5}\s+\w{5}'`* | 310.3 ms | 317.5 ms | **0.98** |
+| count `.` | 95.1 ms | 1052.0 ms | **0.09** |
+| count `-i Шерлок` | 88.7 ms | 116.3 ms | **0.76** |
+| `-n the` (3.5M matching lines) | 425.8 ms | 768.0 ms | **0.55** |
+| `-n --color always the`* | 172.6 ms | 411.2 ms | **0.42** |
+| stdin count `Sherlock Holmes` | 88.1 ms | 95.9 ms | **0.92** |
 
-On a 128 MiB slice, dense forced-color output took 658 ms versus 4403 ms; sparse forced-color output took 28.7 ms versus 32.4 ms. Output bytes were compared exactly, including all non-overlapping highlighted matches.
+### Linux source tree (79K files, 1.3 GB searched)
 
-### Linux source tree (1.7 GiB, 79K files)
+Shallow clone of the Linux kernel; both tools respect its `.gitignore` files.
 
-| Mode | zg | rg | zg / rg |
-|------|---:|---:|--------:|
-| absent, `-q -j1` | 774.7 ms | 863.8 ms | **0.90** |
-| absent, `-q -j8` | 107.9 ms | 177.8 ms | **0.61** |
-| early match, `-q -j8` | 2.8 ms | 7.8 ms | **0.36** |
-| list files, `-l -j8` | 113.5 ms | 182.0 ms | **0.62** |
-| count files, `-c -j8` | 125.6 ms | 194.7 ms | **0.65** |
+| Mode and pattern | zg | rg | zg / rg |
+|------------------|---:|---:|--------:|
+| `-n PM_RESUME` | 136.1 ms | 182.5 ms | **0.75** |
+| `-n -i PM_RESUME` | 145.7 ms | 200.6 ms | **0.73** |
+| `-n -w PM_RESUME` | 131.1 ms | 182.8 ms | **0.72** |
+| `-n '[A-Z]+_RESUME'` | 133.2 ms | 184.6 ms | **0.72** |
+| `-n` 4-literal alternation | 157.4 ms | 205.0 ms | **0.77** |
+| `-n -i` 4-literal alternation | 156.3 ms | 254.0 ms | **0.62** |
+| `-n` five `\w{5}` words (no literal) | 814.2 ms | 875.6 ms | **0.93** |
+| `-n 'αβγ\|λ'` | 118.6 ms | 188.1 ms | **0.63** |
+| `-c PM_RESUME` | 142.1 ms | 177.7 ms | **0.80** |
+| `-l PM_RESUME` | 131.0 ms | 178.5 ms | **0.73** |
+| `-q`, absent literal | 121.1 ms | 174.6 ms | **0.69** |
+| `-n static` (dense output) | 161.8 ms | 226.7 ms | **0.71** |
+| `-j1 -n PM_RESUME` | 459.3 ms | 646.3 ms | **0.71** |
 
-Sorted recursive normal, list, and count output was byte-for-byte identical for the benchmark pattern.
+On this tree the kernel work of opening and reading the files is most of the cost. A minimal C program that only opens, reads and closes the same files needs about 0.34 s of system CPU, and zg uses about 0.36 s.
 
-### Peak resident memory
+### Peak resident memory and system calls
 
-GNU `time` maximum RSS (median of three runs):
+Peak RSS from GNU `time`; system calls from `strace -f -c`.
 
-| Workload | zg | rg |
-|----------|---:|---:|
-| 512 MiB explicit-file count | 4.5 MiB | 513 MiB |
-| 512 MiB stdin count | 0.6 MiB | 4.4 MiB |
-| 2 MiB single long line | 0.6 MiB | 5.5 MiB |
-| 1.7 GiB recursive absent search, `-j8` | 3.2 MiB | 13.4 MiB |
+| Workload | zg RSS | rg RSS | zg syscalls | rg syscalls |
+|----------|-------:|-------:|------------:|------------:|
+| 512 MiB explicit-file count | 3.2 MiB | 517 MiB | 283 | 124 |
+| 512 MiB stdin count | 0.9 MiB | 5.3 MiB | 2,074 | 8,311 |
+| 512 MiB dense output (`-n the`) | 3.3 MiB | 517 MiB | 3,386 | 46,720 |
+| 2 MiB single long line | 2.6 MiB | 7.2 MiB | – | – |
+| Linux tree, `-n PM_RESUME` | 3.3 MiB | 8.1 MiB | 269,778 | 433,748 |
+| Linux tree, `\w{5}` regex | 7.9 MiB | 14.0 MiB | 269,842 | 434,363 |
+
+RSS includes resident file-backed pages of mapped inputs, which is why rg's explicit-file figure is close to the file size. zg releases mapped pages every 2 MiB, which costs a few hundred `madvise` calls per 512 MiB file.
 
 ## Project Structure
 
@@ -287,19 +313,22 @@ zipgrep/
 ├── build.zig.zon         # Package manifest
 ├── src/
 │   ├── main.zig          # CLI entry point and argument parsing
-│   ├── simd.zig          # SIMD byte/substring search (two-byte fingerprinting)
-│   ├── regex.zig         # Thompson NFA regex engine
+│   ├── simd.zig          # SIMD byte/substring/byte-set search (packed pairs, Teddy, Truffle)
+│   ├── linedfa.zig       # Lazy-DFA line engine: parser, UTF-8 byte NFA, prefilters
+│   ├── regex.zig         # Thompson/Pike NFA regex engine (match spans)
 │   ├── literal.zig       # Literal extraction and alternation detection
 │   ├── aho_corasick.zig  # Aho-Corasick multi-pattern search
 │   ├── matcher.zig       # Pattern matching coordinator
-│   ├── walker.zig        # Directory traversal and binary detection
+│   ├── walker.zig        # Search roots and ancestor ignore files
 │   ├── parallel_walker.zig # Parallel directory traversal with work stealing
 │   ├── reader.zig        # Streaming file I/O with buffer-first search
 │   ├── gitignore.zig     # Gitignore and glob pattern parsing
 │   ├── output.zig        # Colorized output formatting
-│   └── deque.zig         # Double-ended queue for work distribution
+│   ├── deque.zig         # Double-ended queue for work distribution
+│   ├── sys.zig           # Raw-syscall OS layer (libc on non-Linux targets)
+│   └── unicode_*.zig     # Unicode Perl-word and simple case-fold tables
 ├── tests/                # Integration tests
-└── benchsuite/           # Benchmark suite
+└── benchsuite/           # Benchmark suite and correctness-gated comparison harness
 ```
 
 ## Comparison with ripgrep
@@ -310,8 +339,8 @@ This comparison targets ripgrep 15.2.0. Ripgrep uses its Rust finite-automata re
 
 | Feature | zipgrep | ripgrep 15.2.0 |
 |---------|---------|----------------|
-| Performance | Faster in the reported warm-cache workloads above | Workload dependent |
-| Regex engine | Custom bounded Thompson/Pike NFA with bounded DFA acceleration | Rust regex automata by default; optional PCRE2 via `-P` |
+| Performance | Faster in every reported warm-cache workload above (one tie) | Workload dependent |
+| Regex engine | Custom lazy DFA for line selection; Thompson/Pike NFA for match spans | Rust regex automata by default; optional PCRE2 via `-P` |
 | Counted repetition | ✓ `{m}`, `{m,}`, `{m,n}`; subject to a 256-state NFA limit | ✓ |
 | Lazy quantifiers and captures | ✗ | ✓ in the default engine |
 | Look-around and pattern backreferences | ✗ | ✓ with `-P`; not supported by the default engine |
@@ -327,7 +356,7 @@ This comparison targets ripgrep 15.2.0. Ripgrep uses its Rust finite-automata re
 | JSON output | ✗ | ✓ |
 | Output replacement | ✗ | ✓; changes output, not files |
 | Encoding/transcoding | ✗ raw bytes plus UTF-8-aware regex paths | ✓ BOM detection and `--encoding` |
-| Binary size | About 4.5 MiB | About 5.2 MiB for the Linux musl binary used in the benchmarks |
+| Binary size | About 400 KB stripped | About 3.8 MB (ripgrep 16.0.0, stripped release-lto build used in the benchmarks) |
 
 ### What zipgrep Supports
 
@@ -468,7 +497,7 @@ zipgrep demonstrates several Zig advantages for systems programming:
 - [ ] Binary stdin parity and `--binary`/`-a` controls
 - [ ] `.ignore`, `.rgignore`, Git exclude files, richer gitignore semantics, file types, and symlink controls
 - [ ] Multiple/pattern-file/fixed-string input, encoding support, stable sorting, and machine-oriented output controls
-- [ ] A reproducible benchmark harness covering the published timing and RSS scenarios
+- [x] A reproducible benchmark harness covering the published timing and RSS scenarios (`benchsuite/compare.py`)
 
 ## License
 
