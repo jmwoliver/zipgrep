@@ -5,6 +5,10 @@ const literal = @import("literal.zig");
 const aho_corasick = @import("aho_corasick.zig");
 const unicode_word = @import("unicode_word.zig");
 const unicode_case = @import("unicode_case.zig");
+const linedfa = @import("linedfa.zig");
+
+/// Experiment switch for A/B builds of the lazy-DFA line engine.
+const use_linedfa = true;
 
 const special_fold_patterns = [_][]const u8{ "K", "ſ" };
 const special_fold_plan = simd.prepareSmallLiteralPlan(&special_fold_patterns, false);
@@ -54,12 +58,39 @@ pub const Matcher = struct {
     fixed_alternation_plan: ?simd.SmallLiteralPlan,
     fixed_patterns: [8][]const u8,
     fixed_teddy_plan: ?simd.SmallLiteralPlan,
+    /// Lazy-DFA engine answering "which line matches" (no spans).
+    line_dfa: ?*linedfa.LineDfa = null,
 
     pub fn init(allocator: std.mem.Allocator, pattern: []const u8, ignore_case: bool, word_boundary: bool) !Matcher {
         return initWithOptions(allocator, pattern, ignore_case, word_boundary, .{});
     }
 
-    pub fn initWithOptions(allocator: std.mem.Allocator, pattern: []const u8, ignore_case: bool, word_boundary: bool, options: struct { unicode_alternation_dfa: bool = true }) !Matcher {
+    pub const InitOptions = struct { unicode_alternation_dfa: bool = true };
+
+    pub fn initWithOptions(allocator: std.mem.Allocator, pattern: []const u8, ignore_case: bool, word_boundary: bool, options: InitOptions) !Matcher {
+        var m = try initStrategies(allocator, pattern, ignore_case, word_boundary, options);
+        errdefer m.deinit();
+        if (use_linedfa and m.wantsLineDfa()) {
+            m.line_dfa = try linedfa.LineDfa.compile(allocator, pattern, .{
+                .ignore_case = ignore_case,
+                .word = word_boundary,
+            });
+        }
+        return m;
+    }
+
+    /// The lazy DFA replaces scalar-NFA and Unicode-folding fallbacks. Plain
+    /// and ASCII-folded literals and literal alternations keep their SIMD paths.
+    fn wantsLineDfa(self: *const Matcher) bool {
+        if (self.is_multi_literal or self.fixed_alternation_info != null) return false;
+        if (self.regex_engine) |*re| return !re.hasSpecializedLineSearch();
+        if (self.is_literal and self.ignore_case) {
+            return containsNonAscii(self.pattern) or asciiPatternNeedsNonAsciiFold(self.pattern);
+        }
+        return false;
+    }
+
+    fn initStrategies(allocator: std.mem.Allocator, pattern: []const u8, ignore_case: bool, word_boundary: bool, options: InitOptions) !Matcher {
         if (containsLineTerminator(pattern)) return error.NewlineNotAllowed;
 
         // First, try to detect pure-literal alternation for AC optimization
@@ -208,6 +239,10 @@ pub const Matcher = struct {
     }
 
     pub fn deinit(self: *Matcher) void {
+        if (self.line_dfa) |d| {
+            d.destroy(self.allocator);
+            self.line_dfa = null;
+        }
         if (self.regex_engine) |*re| {
             re.deinit();
         }
@@ -239,6 +274,9 @@ pub const Matcher = struct {
     /// Return only the end offset when callers do not need the matching span.
     /// Regex DFAs can avoid the more expensive leftmost/greedy span recovery.
     pub fn findFirstEndFrom(self: *const Matcher, haystack: []const u8, start_offset: usize) ?usize {
+        if (self.line_dfa) |d| {
+            if (d.findEnd(haystack, start_offset)) |end| return end else |_| {}
+        }
         if (!self.word_boundary and !self.is_literal and self.fixed_alternation_info == null) {
             if (self.regex_engine) |*re| return re.findEndFrom(haystack, start_offset);
         }
@@ -792,6 +830,7 @@ pub const Matcher = struct {
     }
 
     pub fn supportsFastLineCount(self: *const Matcher) bool {
+        if (self.line_dfa != null) return false;
         return self.is_literal and !self.word_boundary and self.pattern.len >= 1 and
             std.mem.indexOfScalar(u8, self.pattern, '\n') == null and
             std.mem.indexOfScalar(u8, self.pattern, 0) == null and
@@ -900,6 +939,7 @@ pub const Matcher = struct {
     }
 
     pub fn supportsFastRegexLineCount(self: *const Matcher) bool {
+        if (self.line_dfa != null) return true;
         if (self.is_literal or self.fixed_alternation_info != null) return false;
         if (self.regex_engine) |*re| {
             return if (self.word_boundary) re.supportsFastWordLineCount() else re.supportsFastLineCount();
@@ -908,6 +948,10 @@ pub const Matcher = struct {
     }
 
     pub fn countRegexLines(self: *const Matcher, data: []const u8, check_nul: bool) ?LineCount {
+        if (self.line_dfa) |d| {
+            if (countDfaLines(d, data, check_nul)) |result| return result else |_| {}
+            return self.countLinesSlow(data, check_nul);
+        }
         if (!self.supportsFastRegexLineCount()) return null;
         if (self.regex_engine) |*re| {
             return if (self.word_boundary)
@@ -916,6 +960,51 @@ pub const Matcher = struct {
                 re.countMatchingLines(data, check_nul);
         }
         return null;
+    }
+
+    fn countDfaLines(d: *const linedfa.LineDfa, data: []const u8, check_nul_in: bool) linedfa.SearchError!LineCount {
+        // Matching-line NUL checks are rare work: one SIMD pass decides
+        // whether any line could need it.
+        const check_nul = check_nul_in and simd.findByteValue(data, 0) != null;
+        if (!check_nul) return .{ .count = try d.countLines(data, 0), .binary_offset = null };
+        var count: usize = 0;
+        var binary_offset: ?usize = null;
+        var pos: usize = 0;
+        while (pos <= data.len) {
+            const end = (try d.findEnd(data, pos)) orelse break;
+            // Matches never contain '\n': one ending after a trailing newline is
+            // the empty phantom line past EOF, not a line of the input.
+            if (end == data.len and data.len > 0 and data[data.len - 1] == '\n') break;
+            const line_start = if (std.mem.lastIndexOfScalar(u8, data[pos..end], '\n')) |nl| pos + nl + 1 else pos;
+            const line_end = if (simd.findNewline(data[end..])) |nl| end + nl else data.len;
+            count += 1;
+            if (check_nul and binary_offset == null) {
+                if (simd.findByteValue(data[line_start..line_end], 0)) |nul| binary_offset = line_start + nul;
+            }
+            if (line_end >= data.len) break;
+            pos = line_end + 1;
+        }
+        return .{ .count = count, .binary_offset = binary_offset };
+    }
+
+    /// Generic per-line fallback when the lazy DFA declines a buffer.
+    fn countLinesSlow(self: *const Matcher, data: []const u8, check_nul: bool) LineCount {
+        var count: usize = 0;
+        var binary_offset: ?usize = null;
+        var line_start: usize = 0;
+        while (line_start < data.len) {
+            const line_end = line_start + (simd.findNewline(data[line_start..]) orelse (data.len - line_start));
+            const line = data[line_start..line_end];
+            if (self.findFirstFrom(line, 0) != null) {
+                count += 1;
+                if (check_nul and binary_offset == null) {
+                    if (simd.findByteValue(line, 0)) |nul| binary_offset = line_start + nul;
+                }
+            }
+            if (line_end == data.len) break;
+            line_start = line_end + 1;
+        }
+        return .{ .count = count, .binary_offset = binary_offset };
     }
 
     fn findLiteralInFrom(self: *const Matcher, haystack: []const u8, start_offset: usize) ?MatchResult {

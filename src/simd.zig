@@ -2244,3 +2244,92 @@ test "word lane classification agrees with ASCII predicate for every byte" {
         }
     }
 }
+
+// ============================================================================
+// Arbitrary byte-set scanning (Hyperscan's "Truffle"): two nibble-indexed
+// shuffles classify any 256-bit set without per-member comparisons.
+// ============================================================================
+
+pub const ByteSet = struct {
+    /// Lane n (per 16-byte lane): bit h set if byte (h << 4 | n) is a member, h < 8.
+    lo_table: Vec,
+    /// Same for bytes 0x80..0xFF (h - 8).
+    hi_table: Vec,
+    member: [256]bool,
+
+    pub fn init(member: *const [256]bool) ByteSet {
+        var lo: [VECTOR_WIDTH]u8 = [_]u8{0} ** VECTOR_WIDTH;
+        var hi: [VECTOR_WIDTH]u8 = [_]u8{0} ** VECTOR_WIDTH;
+        for (0..256) |b| {
+            if (!member[b]) continue;
+            const n = b & 0x0f;
+            const h: u3 = @intCast((b >> 4) & 7);
+            var lane = n;
+            while (lane < VECTOR_WIDTH) : (lane += 16) {
+                if (b < 0x80) lo[lane] |= @as(u8, 1) << h else hi[lane] |= @as(u8, 1) << h;
+            }
+        }
+        return .{ .lo_table = lo, .hi_table = hi, .member = member.* };
+    }
+};
+
+const truffle_bits: Vec = blk: {
+    var v: [VECTOR_WIDTH]u8 = undefined;
+    for (0..VECTOR_WIDTH) |i| v[i] = if (i % 16 < 8) @as(u8, 1) << @intCast(i % 16) else 0;
+    break :blk v;
+};
+
+inline fn truffleMask(set: *const ByteSet, chunk: Vec) std.meta.Int(.unsigned, VECTOR_WIDTH) {
+    const t1 = shuffleTeddy(set.lo_table, chunk);
+    const t2 = shuffleTeddy(set.hi_table, chunk ^ @as(Vec, @splat(0x80)));
+    const high: Vec = (chunk >> @as(@Vector(VECTOR_WIDTH, u3), @splat(4))) & @as(Vec, @splat(7));
+    const sel = shuffleTeddy(truffle_bits, high);
+    const hit: BoolVec = ((t1 | t2) & sel) != @as(Vec, @splat(0));
+    return @bitCast(hit);
+}
+
+/// First index >= start of a byte in `set`, or null.
+pub fn findByteSet(haystack: []const u8, start: usize, set: *const ByteSet) ?usize {
+    var pos = start;
+    if (comptime packed_shuffle_available) {
+        while (pos + 2 * VECTOR_WIDTH <= haystack.len) {
+            const m0 = truffleMask(set, haystack[pos..][0..VECTOR_WIDTH].*);
+            const m1 = truffleMask(set, haystack[pos + VECTOR_WIDTH ..][0..VECTOR_WIDTH].*);
+            if ((m0 | m1) != 0) {
+                if (m0 != 0) return pos + @ctz(m0);
+                return pos + VECTOR_WIDTH + @ctz(m1);
+            }
+            pos += 2 * VECTOR_WIDTH;
+        }
+        while (pos + VECTOR_WIDTH <= haystack.len) {
+            const m = truffleMask(set, haystack[pos..][0..VECTOR_WIDTH].*);
+            if (m != 0) return pos + @ctz(m);
+            pos += VECTOR_WIDTH;
+        }
+    }
+    while (pos < haystack.len) : (pos += 1) {
+        if (set.member[haystack[pos]]) return pos;
+    }
+    return null;
+}
+
+test "findByteSet matches scalar membership" {
+    var member = [_]bool{false} ** 256;
+    for ([_]u8{ '0', '5', '9', 0x80, 0xc3, 0xff, '\n', 0 }) |b| member[b] = true;
+    const set = ByteSet.init(&member);
+    var buf: [300]u8 = undefined;
+    var prng = std.Random.DefaultPrng.init(7);
+    for (0..2000) |_| {
+        for (&buf) |*b| {
+            b.* = prng.random().int(u8);
+            if (member[b.*] and prng.random().int(u8) < 250) b.* = 'a';
+        }
+        const start = prng.random().uintLessThan(usize, buf.len);
+        var expect: ?usize = null;
+        for (buf[start..], start..) |b, i| if (member[b]) {
+            expect = i;
+            break;
+        };
+        try std.testing.expectEqual(expect, findByteSet(&buf, start, &set));
+    }
+}

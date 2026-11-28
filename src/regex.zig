@@ -650,6 +650,12 @@ pub const Regex = struct {
         return hits;
     }
 
+    /// Shapes with dedicated counting kernels that beat a general DFA.
+    pub fn hasSpecializedLineSearch(self: *const Regex) bool {
+        return self.empty_line_only or self.any_run_info != null or
+            self.unicode_class_state != null or self.isSingleAny();
+    }
+
     pub fn supportsFastLineCount(self: *const Regex) bool {
         if (self.empty_line_only or self.any_run_info != null or self.unicode_class_state != null) return true;
         if (self.unanchored_dfa == null) return false;
