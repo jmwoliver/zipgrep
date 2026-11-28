@@ -535,10 +535,7 @@ pub const ParallelWalker = struct {
                 self.recordError(work.path, err);
                 break;
             }) orelse break;
-            // Skip hidden files/dirs unless --hidden is set
-            if (!self.config.hidden and entry.name.len > 0 and entry.name[0] == '.') {
-                continue;
-            }
+            const is_hidden = entry.name.len > 0 and entry.name[0] == '.';
 
             // Skip common VCS directories
             if (entry.kind == .directory and gitignore.GitignoreMatcher.isCommonIgnoredDir(entry.name)) {
@@ -551,17 +548,19 @@ pub const ParallelWalker = struct {
             };
             const is_dir = entry.kind == .directory;
 
-            // Check gitignore
-            if (effective_ignore) |node| {
-                if (node.state.isIgnored(full_path, is_dir)) {
-                    WorkItem.allocator.free(full_path);
-                    continue;
-                }
-            } else if (self.base_ignore_matcher) |base| {
-                if (base.isIgnored(full_path, is_dir)) {
-                    WorkItem.allocator.free(full_path);
-                    continue;
-                }
+            // Check gitignore. As in ripgrep, the hidden-file filter applies
+            // only when no ignore rule matched: `!.clang-format` whitelists a
+            // dotfile so it is searched without --hidden.
+            const ignore_match: ?bool = if (effective_ignore) |node|
+                node.state.matched(full_path, is_dir)
+            else if (self.base_ignore_matcher) |base|
+                base.matched(full_path, is_dir)
+            else
+                null;
+            const skip = if (ignore_match) |ignored| ignored else (is_hidden and !self.config.hidden);
+            if (skip) {
+                WorkItem.allocator.free(full_path);
+                continue;
             }
 
             // Check glob patterns from -g/--glob flags

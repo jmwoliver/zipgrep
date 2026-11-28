@@ -27,6 +27,12 @@ const Pattern = struct {
 };
 
 fn applyPatterns(patterns: []const Pattern, path: []const u8, is_dir: bool, initial: bool) bool {
+    return applyPatternsMatch(patterns, path, is_dir, initial) orelse false;
+}
+
+/// Last-match-wins evaluation. `null` means no pattern matched, which callers
+/// need to apply ripgrep's rule that whitelisted hidden entries are searched.
+fn applyPatternsMatch(patterns: []const Pattern, path: []const u8, is_dir: bool, initial: ?bool) ?bool {
     var ignored = initial;
     var active_root_ptr: ?[*]const u8 = null;
     var rel_path: ?[]const u8 = null;
@@ -458,6 +464,11 @@ pub const GitignoreMatcher = struct {
         return applyPatterns(self.patterns.items, path, is_dir, false);
     }
 
+    /// Tri-state match: true = ignored, false = whitelisted, null = no rule.
+    pub fn matched(self: *const GitignoreMatcher, path: []const u8, is_dir: bool) ?bool {
+        return applyPatternsMatch(self.patterns.items, path, is_dir, null);
+    }
+
     /// Simplified check for paths (assumes file, not directory)
     pub fn isIgnoredFile(self: *const GitignoreMatcher, path: []const u8) bool {
         return self.isIgnored(path, false);
@@ -671,14 +682,19 @@ pub const GitignoreState = struct {
 
     /// Check if a path should be ignored
     pub fn isIgnored(self: *const GitignoreState, path: []const u8, is_dir: bool) bool {
-        const ignored = if (self.parent) |parent|
-            parent.isIgnored(path, is_dir)
-        else if (self.base) |base|
-            base.isIgnored(path, is_dir)
-        else
-            false;
+        return self.matched(path, is_dir) orelse false;
+    }
 
-        return applyPatterns(self.local_patterns.items, path, is_dir, ignored);
+    /// Tri-state match: true = ignored, false = whitelisted, null = no rule.
+    pub fn matched(self: *const GitignoreState, path: []const u8, is_dir: bool) ?bool {
+        const inherited = if (self.parent) |parent|
+            parent.matched(path, is_dir)
+        else if (self.base) |base|
+            base.matched(path, is_dir)
+        else
+            null;
+
+        return applyPatternsMatch(self.local_patterns.items, path, is_dir, inherited);
     }
 
     /// Check if a file should be ignored

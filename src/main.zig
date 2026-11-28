@@ -100,8 +100,75 @@ fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !Conf
     return parseArgsFromSlice(allocator, args_list.items);
 }
 
+const short_flag_names: [256][2]u8 = blk: {
+    var table: [256][2]u8 = undefined;
+    for (&table, 0..) |*entry, c| entry.* = .{ '-', @intCast(c) };
+    break :blk table;
+};
+
+fn shortTakesValue(c: u8) bool {
+    return c == 'j' or c == 'd' or c == 'g';
+}
+
+fn longTakesValue(name: []const u8) bool {
+    const names = [_][]const u8{ "--threads", "--max-depth", "--color", "--glob" };
+    for (names) |n| if (std.mem.eql(u8, name, n)) return true;
+    return false;
+}
+
+/// Rewrite ripgrep-style compact forms into one flag per argument:
+/// `-in` -> `-i -n`, `-j4` -> `-j 4`, `--threads=4` -> `--threads 4`.
+/// Values of value-taking flags and everything after `--` are left verbatim.
+fn normalizeArgs(allocator: std.mem.Allocator, args: []const []const u8) ![]const []const u8 {
+    var out: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer out.deinit(allocator);
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--")) {
+            try out.appendSlice(allocator, args[i..]);
+            break;
+        }
+        if (std.mem.startsWith(u8, arg, "--")) {
+            if (std.mem.indexOfScalar(u8, arg, '=')) |eq| {
+                try out.append(allocator, arg[0..eq]);
+                try out.append(allocator, arg[eq + 1 ..]);
+            } else {
+                try out.append(allocator, arg);
+                if (longTakesValue(arg) and i + 1 < args.len) {
+                    i += 1;
+                    try out.append(allocator, args[i]);
+                }
+            }
+            continue;
+        }
+        if (arg.len < 2 or arg[0] != '-') {
+            try out.append(allocator, arg);
+            continue;
+        }
+        // Short flag (cluster).
+        var k: usize = 1;
+        while (k < arg.len) : (k += 1) {
+            const c = arg[k];
+            try out.append(allocator, &short_flag_names[c]);
+            if (shortTakesValue(c)) {
+                if (k + 1 < arg.len) {
+                    try out.append(allocator, arg[k + 1 ..]);
+                } else if (i + 1 < args.len) {
+                    i += 1;
+                    try out.append(allocator, args[i]);
+                }
+                break;
+            }
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 /// Parse arguments from a slice of strings (testable version)
-pub fn parseArgsFromSlice(allocator: std.mem.Allocator, args: []const []const u8) !Config {
+pub fn parseArgsFromSlice(allocator: std.mem.Allocator, raw_args: []const []const u8) !Config {
+    const args = try normalizeArgs(allocator, raw_args);
+    defer allocator.free(args);
     var pattern: ?[]const u8 = null;
     var paths: std.ArrayListUnmanaged([]const u8) = .empty;
     defer paths.deinit(allocator);
@@ -675,6 +742,21 @@ test "parseArgs multiple -g flags" {
     try std.testing.expect(!config.glob_patterns[0].negated);
     try std.testing.expectEqualStrings("tests/", config.glob_patterns[1].pattern);
     try std.testing.expect(config.glob_patterns[1].negated);
+}
+
+test "parseArgs compact forms" {
+    const allocator = std.testing.allocator;
+    const args = [_][]const u8{ "-in", "-j2", "--max-depth=3", "-g!*.o", "pat" };
+    const config = try parseArgsFromSlice(allocator, &args);
+    defer allocator.free(config.paths);
+    defer allocator.free(config.glob_patterns);
+    try std.testing.expect(config.ignore_case);
+    try std.testing.expectEqual(@as(?bool, true), config.line_number);
+    try std.testing.expectEqual(@as(?usize, 2), config.num_threads);
+    try std.testing.expectEqual(@as(?usize, 3), config.max_depth);
+    try std.testing.expectEqualStrings("*.o", config.glob_patterns[0].pattern);
+    try std.testing.expect(config.glob_patterns[0].negated);
+    try std.testing.expectEqualStrings("pat", config.pattern);
 }
 
 test "parseArgs --glob long form" {
