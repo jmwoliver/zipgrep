@@ -861,6 +861,7 @@ pub const Regex = struct {
         if (self.empty_line_only) return .{ .count = simd.countEmptyLines(input), .binary_offset = null };
         if (self.any_run_info) |info| return self.countAnyRunLines(input, info.minimum, check_nul);
         if (self.unicode_class_state != null) return self.countUnicodeClassLines(input, check_nul);
+        if (self.isSingleAny()) return countSingleAnyLines(input, check_nul);
         if (self.literal_info != null) {
             const info = self.selectedLiteral(input, 0);
             // A long literal prefix with a small assertion tail (e.g. foo$)
@@ -1013,6 +1014,43 @@ pub const Regex = struct {
         if (self.states.items.len != 2) return false;
         const start_state = self.states.items[self.start];
         return start_state.transition == .any and start_state.out1 == self.match_state;
+    }
+
+    /// Lines matching `.`: every line with at least one valid scalar other
+    /// than '\n'. All-ASCII buffers reduce to lines minus empty lines (SIMD);
+    /// only lines made entirely of non-ASCII bytes need decoding.
+    fn countSingleAnyLines(input: []const u8, check_nul: bool) matcher_mod.LineCount {
+        if (input.len == 0) return .{ .count = 0, .binary_offset = null };
+        const lines = simd.countNewlines(input) + @intFromBool(input[input.len - 1] != '\n');
+        var count = lines - simd.countEmptyLines(input);
+        var pos: usize = 0;
+        while (pos < input.len) {
+            const high = pos + (simd.findNonAscii(input[pos..]) orelse break);
+            const line_start = if (std.mem.lastIndexOfScalar(u8, input[pos..high], '\n')) |nl| pos + nl + 1 else pos;
+            const line_end = high + (simd.findNewline(input[high..]) orelse (input.len - high));
+            const line = input[line_start..line_end];
+            var has_ascii = false;
+            for (line) |b| if (b < 0x80) {
+                has_ascii = true;
+                break;
+            };
+            if (!has_ascii) {
+                var valid = false;
+                var i: usize = 0;
+                while (i < line.len) {
+                    const decoded = decodeScalar(line, i);
+                    if (decoded.valid) {
+                        valid = true;
+                        break;
+                    }
+                    i += decoded.len;
+                }
+                if (!valid) count -= 1;
+            }
+            pos = line_end + 1;
+        }
+        // NUL is a valid scalar, so any NUL lies on a matching line.
+        return .{ .count = count, .binary_offset = if (check_nul) simd.findByteValue(input, 0) else null };
     }
 
     fn findSingleAnyFrom(self: *const Regex, input: []const u8, start_offset: usize) ?matcher_mod.MatchResult {
