@@ -79,6 +79,40 @@ pub const WorkItem = struct {
     }
 };
 
+/// A directory's searchable files, shared so idle workers can help with a
+/// large directory instead of waiting for its lister. Files are claimed with
+/// an atomic cursor; the directory descriptor lives until the last release.
+const FileBatch = struct {
+    ref_count: std.atomic.Value(u32),
+    next: std.atomic.Value(u32),
+    count: u32,
+    dirfd: sys.fd_t,
+    short_read_eof: bool,
+    dir_path: []u8,
+    /// NUL-terminated names, indexed by `offsets`.
+    names: []u8,
+    offsets: []u32,
+
+    const allocator = std.heap.smp_allocator;
+
+    fn retain(self: *FileBatch) void {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *FileBatch) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) != 1) return;
+        sys.close(self.dirfd);
+        allocator.free(self.dir_path);
+        allocator.free(self.names);
+        allocator.free(self.offsets);
+        allocator.destroy(self);
+    }
+
+    fn remaining(self: *const FileBatch) bool {
+        return self.next.load(.monotonic) < self.count;
+    }
+};
+
 /// Per-thread scratch state, reused across every directory and file.
 const Worker = struct {
     walker: *ParallelWalker,
@@ -134,6 +168,14 @@ pub const ParallelWalker = struct {
     broken_pipe: std.atomic.Value(bool),
     error_mutex: sys.Mutex,
 
+    /// File batches other workers may help with (see FileBatch).
+    batch_mutex: sys.Mutex = .{},
+    batches: [MAX_BATCHES]?*FileBatch = @splat(null),
+    batch_count: std.atomic.Value(u32) = .init(0),
+
+    const MAX_BATCHES = 64;
+    /// Directories with fewer searchable files are not worth sharing.
+    const MIN_SHARED_FILES = 4;
     const READ_BUFFER_SIZE: usize = 256 * 1024;
     const LIST_BUFFER_SIZE: usize = 64 * 1024;
 
@@ -338,6 +380,14 @@ pub const ParallelWalker = struct {
                 continue;
             }
 
+            if (self.batch_count.load(.acquire) != 0) {
+                if (self.claimBatch()) |batch| {
+                    self.consumeBatch(w, batch);
+                    batch.release();
+                    continue;
+                }
+            }
+
             // Brief spin: work often appears within microseconds.
             var found = false;
             for (0..64) |_| {
@@ -353,7 +403,7 @@ pub const ParallelWalker = struct {
             // a sleeper before re-checking closes the lost-wakeup window.
             const seen = self.epoch.load(.seq_cst);
             _ = self.sleepers.fetchAdd(1, .seq_cst);
-            if (!self.anyQueued() and !self.done.load(.seq_cst)) {
+            if (!self.anyQueued() and !self.done.load(.seq_cst) and !self.anyClaimable()) {
                 sys.futexWait(&self.epoch, seen, 10 * std.time.ns_per_ms);
             }
             _ = self.sleepers.fetchSub(1, .seq_cst);
@@ -500,23 +550,150 @@ pub const ParallelWalker = struct {
         if (!any_files) return;
 
         const short_read_eof = sys.shortReadMeansEof(dirfd);
+        var file_count: u32 = 0;
+        for (w.entries.items) |e| file_count += @intFromBool(e.search);
+        if (self.num_threads > 1 and file_count >= MIN_SHARED_FILES) {
+            if (self.makeBatch(w, work.path, dirfd, short_read_eof, file_count)) |batch| {
+                dir.fd = -1; // the batch owns the descriptor now
+                self.registerBatch(batch);
+                self.consumeBatch(w, batch);
+                self.unregisterBatch(batch);
+                batch.release();
+                return;
+            }
+        }
         for (w.entries.items) |e| {
             if (!e.search) continue;
             if (self.done.load(.acquire)) return;
             const entry_name = w.name(e);
             @memcpy(w.path_buf[prefix_len..][0..entry_name.len], entry_name);
-            const full_path = w.path_buf[0 .. prefix_len + entry_name.len];
-            const fd = sys.openat(dirfd, w.nameZ(e), .file) catch |err| {
-                self.recordError(full_path, err);
-                continue;
-            };
-            var stream = reader.StreamingLineReader.initBorrowed(fd, &w.slot, short_read_eof) catch |err| {
-                sys.close(fd);
-                self.recordError(full_path, err);
-                continue;
-            };
-            defer stream.deinit();
-            self.searchStream(&stream, full_path, &w.file_buf) catch |err| self.recordError(full_path, err);
+            self.searchAt(w, dirfd, w.nameZ(e), w.path_buf[0 .. prefix_len + entry_name.len], short_read_eof);
+        }
+    }
+
+    fn searchAt(self: *ParallelWalker, w: *Worker, dirfd: sys.fd_t, name_z: [*:0]const u8, full_path: []const u8, short_read_eof: bool) void {
+        const fd = sys.openat(dirfd, name_z, .file) catch |err| {
+            self.recordError(full_path, err);
+            return;
+        };
+        var stream = reader.StreamingLineReader.initBorrowed(fd, &w.slot, short_read_eof) catch |err| {
+            sys.close(fd);
+            self.recordError(full_path, err);
+            return;
+        };
+        defer stream.deinit();
+        self.searchStream(&stream, full_path, &w.file_buf) catch |err| self.recordError(full_path, err);
+    }
+
+    fn makeBatch(self: *ParallelWalker, w: *Worker, dir_path: []const u8, dirfd: sys.fd_t, short_read_eof: bool, count: u32) ?*FileBatch {
+        _ = self;
+        const a = FileBatch.allocator;
+        var names_len: usize = 0;
+        for (w.entries.items) |e| if (e.search) {
+            names_len += e.name_len + 1;
+        };
+        const batch = a.create(FileBatch) catch return null;
+        const path = a.dupe(u8, dir_path) catch {
+            a.destroy(batch);
+            return null;
+        };
+        const names = a.alloc(u8, names_len) catch {
+            a.free(path);
+            a.destroy(batch);
+            return null;
+        };
+        const offsets = a.alloc(u32, count) catch {
+            a.free(names);
+            a.free(path);
+            a.destroy(batch);
+            return null;
+        };
+        var pos: usize = 0;
+        var i: usize = 0;
+        for (w.entries.items) |e| {
+            if (!e.search) continue;
+            offsets[i] = @intCast(pos);
+            @memcpy(names[pos..][0 .. e.name_len + 1], w.names.items[e.name_off..][0 .. e.name_len + 1]);
+            pos += e.name_len + 1;
+            i += 1;
+        }
+        batch.* = .{
+            .ref_count = .init(1),
+            .next = .init(0),
+            .count = count,
+            .dirfd = dirfd,
+            .short_read_eof = short_read_eof,
+            .dir_path = path,
+            .names = names,
+            .offsets = offsets,
+        };
+        return batch;
+    }
+
+    fn registerBatch(self: *ParallelWalker, batch: *FileBatch) void {
+        self.batch_mutex.lock();
+        defer self.batch_mutex.unlock();
+        for (&self.batches) |*slot| if (slot.* == null) {
+            batch.retain();
+            slot.* = batch;
+            _ = self.batch_count.fetchAdd(1, .release);
+            break;
+        };
+        if (self.sleepers.load(.seq_cst) != 0) {
+            _ = self.epoch.fetchAdd(1, .seq_cst);
+            sys.futexWake(&self.epoch, std.math.maxInt(u32));
+        }
+    }
+
+    fn unregisterBatch(self: *ParallelWalker, batch: *FileBatch) void {
+        self.batch_mutex.lock();
+        defer self.batch_mutex.unlock();
+        for (&self.batches) |*slot| if (slot.* == batch) {
+            slot.* = null;
+            _ = self.batch_count.fetchSub(1, .release);
+            batch.release();
+            break;
+        };
+    }
+
+    fn anyClaimable(self: *ParallelWalker) bool {
+        if (self.batch_count.load(.seq_cst) == 0) return false;
+        self.batch_mutex.lock();
+        defer self.batch_mutex.unlock();
+        for (self.batches) |maybe| if (maybe) |batch| {
+            if (batch.remaining()) return true;
+        };
+        return false;
+    }
+
+    fn claimBatch(self: *ParallelWalker) ?*FileBatch {
+        self.batch_mutex.lock();
+        defer self.batch_mutex.unlock();
+        for (self.batches) |maybe| if (maybe) |batch| {
+            if (batch.remaining()) {
+                batch.retain();
+                return batch;
+            }
+        };
+        return null;
+    }
+
+    /// Search files of `batch` until none remain unclaimed.
+    fn consumeBatch(self: *ParallelWalker, w: *Worker, batch: *FileBatch) void {
+        var prefix_len = batch.dir_path.len;
+        @memcpy(w.path_buf[0..prefix_len], batch.dir_path);
+        if (prefix_len == 0 or w.path_buf[prefix_len - 1] != '/') {
+            w.path_buf[prefix_len] = '/';
+            prefix_len += 1;
+        }
+        while (!self.done.load(.acquire)) {
+            const i = batch.next.fetchAdd(1, .monotonic);
+            if (i >= batch.count) break;
+            const name_z: [*:0]const u8 = @ptrCast(batch.names.ptr + batch.offsets[i]);
+            const name = std.mem.span(name_z);
+            if (prefix_len + name.len >= w.path_buf.len) continue;
+            @memcpy(w.path_buf[prefix_len..][0..name.len], name);
+            self.searchAt(w, batch.dirfd, name_z, w.path_buf[0 .. prefix_len + name.len], batch.short_read_eof);
         }
     }
 
