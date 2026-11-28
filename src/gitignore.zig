@@ -33,6 +33,8 @@ const Pattern = struct {
     anchored: bool, // Pattern is relative to gitignore location
     contains_slash: bool, // Pattern contains a slash (besides leading/trailing)
     required_last_byte: ?u8,
+    /// Literal bytes before the first glob metacharacter: every match starts with them.
+    literal_prefix_len: u32 = 0,
 
     fn matchesRelative(self: *const Pattern, rel_path: []const u8, basename: []const u8, is_dir: bool) bool {
         // If pattern is directory-only, only match directories
@@ -45,7 +47,98 @@ const Pattern = struct {
         if (self.required_last_byte) |last| {
             if (target.len == 0 or target[target.len - 1] != last) return false;
         }
+        if (!std.mem.startsWith(u8, target, self.pattern[0..self.literal_prefix_len])) return false;
         return globMatch(self.pattern, target);
+    }
+};
+
+const NONE: u32 = std.math.maxInt(u32);
+
+/// Per-ignore-file lookup structure. Last match wins, so each chain links a
+/// pattern to the previous pattern of the same chain (newest first):
+/// * literal basenames (no glob syntax, no slash) by exact name;
+/// * other patterns by their required final byte, which must equal the
+///   entry name's final byte;
+/// * patterns without a required final byte (ending in `*`, `?`, `]`).
+/// A match scans only the entry's chains and stops at the first hit, never
+/// inspecting older patterns than the best candidate found so far.
+const PatternIndex = struct {
+    groups: std.ArrayListUnmanaged(Group) = .empty,
+    next: std.ArrayListUnmanaged(u32) = .empty,
+
+    const Group = struct {
+        root: []const u8,
+        names: std.StringHashMapUnmanaged(u32) = .empty,
+        buckets: [256]u32 = @splat(NONE),
+        wild: u32 = NONE,
+    };
+
+    fn deinit(self: *PatternIndex, a: std.mem.Allocator) void {
+        for (self.groups.items) |*g| g.names.deinit(a);
+        self.groups.deinit(a);
+        self.next.deinit(a);
+    }
+
+    fn isLiteralName(p: *const Pattern) bool {
+        if (p.anchored or p.contains_slash) return false;
+        for (p.pattern) |c| switch (c) {
+            '*', '?', '[', '\\' => return false,
+            else => {},
+        };
+        return true;
+    }
+
+    fn add(self: *PatternIndex, a: std.mem.Allocator, patterns: []const Pattern, idx: u32) !void {
+        const p = &patterns[idx];
+        if (self.groups.items.len == 0 or !std.mem.eql(u8, self.groups.items[self.groups.items.len - 1].root, p.root)) {
+            try self.groups.append(a, .{ .root = p.root });
+        }
+        const g = &self.groups.items[self.groups.items.len - 1];
+        std.debug.assert(self.next.items.len == idx);
+        try self.next.append(a, NONE);
+        const link = &self.next.items[idx];
+        if (isLiteralName(p)) {
+            const gop = try g.names.getOrPut(a, p.pattern);
+            link.* = if (gop.found_existing) gop.value_ptr.* else NONE;
+            gop.value_ptr.* = idx;
+        } else if (p.required_last_byte) |b| {
+            link.* = g.buckets[b];
+            g.buckets[b] = idx;
+        } else {
+            link.* = g.wild;
+            g.wild = idx;
+        }
+    }
+
+    fn match(self: *const PatternIndex, patterns: []const Pattern, path: []const u8, is_dir: bool, initial: ?bool) ?bool {
+        var result = initial;
+        for (self.groups.items) |*g| {
+            const rel = getRelativePath(path, g.root) orelse continue;
+            if (rel.len == 0) continue;
+            const basename = std.fs.path.basename(rel);
+            if (basename.len == 0) continue;
+            var best: u32 = NONE;
+            if (g.names.get(basename)) |head| {
+                var idx = head;
+                while (idx != NONE) : (idx = self.next.items[idx]) {
+                    if (!patterns[idx].directory_only or is_dir) {
+                        best = idx;
+                        break;
+                    }
+                }
+            }
+            for ([_]u32{ g.buckets[basename[basename.len - 1]], g.wild }) |head| {
+                var idx = head;
+                while (idx != NONE and (best == NONE or idx > best)) : (idx = self.next.items[idx]) {
+                    if (patterns[idx].matchesRelative(rel, basename, is_dir)) {
+                        best = idx;
+                        break;
+                    }
+                }
+            }
+            if (best != NONE) result = !patterns[best].negated;
+        }
+        return result;
     }
 };
 
@@ -260,6 +353,14 @@ fn patternContainsSlash(pattern: []const u8) bool {
 /// A final literal is a necessary condition for a glob match and makes a very
 /// cheap discriminator for extension-heavy ignore files. Character classes and
 /// trailing wildcards cannot supply one.
+fn literalPrefixLen(pattern: []const u8) u32 {
+    for (pattern, 0..) |c, i| switch (c) {
+        '*', '?', '[', '\\' => return @intCast(i),
+        else => {},
+    };
+    return @intCast(pattern.len);
+}
+
 fn requiredLastByte(pattern: []const u8) ?u8 {
     if (pattern.len == 0) return null;
     return switch (pattern[pattern.len - 1]) {
@@ -374,6 +475,7 @@ pub const GitignoreMatcher = struct {
     patterns: std.ArrayListUnmanaged(Pattern),
     pattern_storage: std.ArrayListUnmanaged([]u8),
     root_storage: std.ArrayListUnmanaged([]u8),
+    index: PatternIndex = .{},
 
     pub fn init(allocator: std.mem.Allocator) GitignoreMatcher {
         return .{
@@ -385,6 +487,7 @@ pub const GitignoreMatcher = struct {
     }
 
     pub fn deinit(self: *GitignoreMatcher) void {
+        self.index.deinit(self.allocator);
         for (self.pattern_storage.items) |stored| {
             self.allocator.free(stored);
         }
@@ -472,19 +575,21 @@ pub const GitignoreMatcher = struct {
             .anchored = anchored,
             .contains_slash = contains_slash,
             .required_last_byte = requiredLastByte(pattern),
+            .literal_prefix_len = literalPrefixLen(pattern),
         });
+        try self.index.add(self.allocator, self.patterns.items, @intCast(self.patterns.items.len - 1));
     }
 
     /// Check if a path should be ignored
     /// path should be relative to the search root
     /// is_dir indicates if the path is a directory
     pub fn isIgnored(self: *const GitignoreMatcher, path: []const u8, is_dir: bool) bool {
-        return applyPatterns(self.patterns.items, path, is_dir, false);
+        return self.index.match(self.patterns.items, path, is_dir, false) orelse false;
     }
 
     /// Tri-state match: true = ignored, false = whitelisted, null = no rule.
     pub fn matched(self: *const GitignoreMatcher, path: []const u8, is_dir: bool) ?bool {
-        return applyPatternsMatch(self.patterns.items, path, is_dir, null);
+        return self.index.match(self.patterns.items, path, is_dir, null);
     }
 
     /// Simplified check for paths (assumes file, not directory)
@@ -534,6 +639,7 @@ pub const GitignoreState = struct {
     local_patterns: std.ArrayListUnmanaged(Pattern),
     local_pattern_storage: std.ArrayListUnmanaged([]u8),
     local_root_storage: std.ArrayListUnmanaged([]u8),
+    local_index: PatternIndex = .{},
 
     /// Allocator for local patterns
     allocator: std.mem.Allocator,
@@ -599,7 +705,9 @@ pub const GitignoreState = struct {
                 .anchored = pattern.anchored,
                 .contains_slash = pattern.contains_slash,
                 .required_last_byte = pattern.required_last_byte,
+                .literal_prefix_len = pattern.literal_prefix_len,
             });
+            try new_state.local_index.add(self.allocator, new_state.local_patterns.items, @intCast(new_state.local_patterns.items.len - 1));
         }
 
         return new_state;
@@ -617,6 +725,7 @@ pub const GitignoreState = struct {
         self.local_root_storage.deinit(self.allocator);
 
         self.local_patterns.deinit(self.allocator);
+        self.local_index.deinit(self.allocator);
     }
 
     /// Add a local pattern to this state
@@ -679,7 +788,9 @@ pub const GitignoreState = struct {
             .anchored = anchored,
             .contains_slash = contains_slash,
             .required_last_byte = requiredLastByte(pattern_text),
+            .literal_prefix_len = literalPrefixLen(pattern_text),
         });
+        try self.local_index.add(self.allocator, self.local_patterns.items, @intCast(self.local_patterns.items.len - 1));
     }
 
     /// Load patterns from a gitignore file
@@ -716,7 +827,7 @@ pub const GitignoreState = struct {
         else
             null;
 
-        return applyPatternsMatch(self.local_patterns.items, path, is_dir, inherited);
+        return self.local_index.match(self.local_patterns.items, path, is_dir, inherited);
     }
 
     /// Check if a file should be ignored
@@ -1791,4 +1902,33 @@ test "loadAncestorGitignores: search path not under git root" {
 
     // Should not have loaded any patterns (search path not under git root)
     try std.testing.expectEqual(@as(usize, 0), matcher.patternCount());
+}
+
+test "PatternIndex agrees with linear last-match-wins evaluation" {
+    const a = std.testing.allocator;
+    const lines = [_][]const u8{
+        "*.o",       "!keep.o",   "build/",  "/vmlinux", "tags",     "*.mod.c", "!*.mod.c",
+        "foo*",      "*~",        "a?c",     "[ab]*.h",  "doc/*.txt", "**/gen", "!gen",
+        "Makefile",  "!Makefile", ".*",      "!.gitignore", "x/y/z", "*.tar.*", "core",
+        "/include/config/", "\\#*", "*.[ch]",
+    };
+    var m = GitignoreMatcher.init(a);
+    defer m.deinit();
+    for (lines, 0..) |line, i| try m.addPattern(line, if (i % 3 == 0) "." else "sub");
+    const names = [_][]const u8{
+        "a.o", "keep.o", "build", "vmlinux", "tags", "x.mod.c", "foo", "foobar", "f~", "abc",
+        "a.h", "b.c", "t.txt", "gen", "Makefile", ".git", ".gitignore", "z", "a.tar.gz", "core",
+        "config", "#x", "main.c", "plain",
+    };
+    const dirs = [_][]const u8{ ".", "sub", "sub/doc", "x/y", "sub/x/y", "include", "a/b" };
+    for (dirs) |d| for (names) |n| for ([_]bool{ false, true }) |is_dir| {
+        var buf: [256]u8 = undefined;
+        const path = try std.fmt.bufPrint(&buf, "{s}/{s}", .{ d, n });
+        const expected = applyPatternsMatch(m.patterns.items, path, is_dir, null);
+        const actual = m.matched(path, is_dir);
+        if (expected != actual) {
+            std.debug.print("mismatch {s} dir={} expected={?} actual={?}\n", .{ path, is_dir, expected, actual });
+            return error.TestUnexpectedResult;
+        }
+    };
 }

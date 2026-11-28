@@ -587,7 +587,10 @@ pub const StreamingLineReader = struct {
                 }
             }
 
-            if (track_line_numbers) {
+            // Line numbers only need to carry into a later chunk. The final
+            // chunk (the whole file for most sources) is never counted.
+            const final_chunk = self.eof_reached and self.data_start + process_len == self.data_end;
+            if (track_line_numbers and !final_chunk) {
                 self.line_number += simd.countNewlines(data);
                 if (self.eof_reached and data.len > 0 and data[data.len - 1] != '\n') {
                     self.line_number += 1;
