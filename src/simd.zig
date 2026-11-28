@@ -345,9 +345,11 @@ const PairCache = struct {
 };
 
 threadlocal var exact_pair_cache: PairCache = .{};
-/// Haystacks at least this large (explicit files, mmap windows) choose the
-/// literal's fingerprint pair from a sample of their own bytes.
-const SAMPLE_MIN_HAYSTACK: usize = 1024 * 1024;
+/// Explicit files and stdin are single large sources: their literal
+/// fingerprint pair is chosen from a sample of their own bytes. Files found
+/// while walking a tree are typically small, so sampling each one would cost
+/// more than it saves; they use the static frequency table.
+threadlocal var sample_sources: bool = false;
 threadlocal var folded_pair_cache: PairCache = .{};
 
 /// Begin a new input source. Sampled literal fingerprints remain valid for
@@ -356,6 +358,13 @@ threadlocal var folded_pair_cache: PairCache = .{};
 pub fn resetSubstringCaches() void {
     exact_pair_cache.valid = false;
     folded_pair_cache.valid = false;
+}
+
+/// Begin searching one source on this thread; `sample` enables choosing
+/// fingerprints from the source's own bytes (see `sample_sources`).
+pub fn beginSource(sample: bool) void {
+    resetSubstringCaches();
+    sample_sources = sample;
 }
 
 fn cachedPairMatchesNeedle(cache: PairCache, needle: []const u8, comptime ignore_case: bool) bool {
@@ -625,7 +634,7 @@ pub fn findSubstringFrom(haystack: []const u8, needle: []const u8, start: usize)
             .valid = true,
             .needle_ptr = needle_ptr,
             .needle_len = needle.len,
-            .sampled = if (haystack.len >= SAMPLE_MIN_HAYSTACK)
+            .sampled = if (sample_sources)
                 pickSampledRarePair(haystack, needle)
             else
                 .{ .pair = pickRarePair(needle), .first_count = std.math.maxInt(u16) },
@@ -812,7 +821,7 @@ pub fn findSubstringFromIgnoreCase(haystack: []const u8, needle: []const u8, sta
             .valid = true,
             .needle_ptr = needle_ptr,
             .needle_len = needle.len,
-            .sampled = if (haystack.len >= SAMPLE_MIN_HAYSTACK)
+            .sampled = if (sample_sources)
                 pickSampledRarePairIgnoreCase(haystack, needle)
             else
                 .{ .pair = pickRarePairImpl(needle, true), .first_count = std.math.maxInt(u16) },

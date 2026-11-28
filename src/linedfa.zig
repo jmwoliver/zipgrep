@@ -463,6 +463,8 @@ fn utf8Sequences(a: Allocator, lo0: u21, hi0: u21, out: *std.ArrayListUnmanaged(
 
 const Compiler = struct {
     a: Allocator,
+    /// Per-class temporaries (UTF-8 sequences, trie); reset after each class.
+    scratch: *std.heap.ArenaAllocator,
     insts: std.ArrayListUnmanaged(Inst) = .empty,
     ranges: std.ArrayListUnmanaged(ByteRange) = .empty,
     nodes: []const Node,
@@ -497,12 +499,14 @@ const Compiler = struct {
     const TrieNode = struct { lo: u8, hi: u8, children: std.ArrayListUnmanaged(u32) = .empty };
 
     fn compileClass(self: *Compiler, set: *const ClassSet, next: u32) !u32 {
+        defer _ = self.scratch.reset(.retain_capacity);
+        const t = self.scratch.allocator();
         var seqs: std.ArrayListUnmanaged(Utf8Seq) = .empty;
-        for (set.ranges.items) |r| try utf8Sequences(self.a, r.lo, r.hi, &seqs);
+        for (set.ranges.items) |r| try utf8Sequences(t, r.lo, r.hi, &seqs);
         if (seqs.items.len == 0) return self.push(.{ .op = .sparse, .range_len = 0 }); // never matches
         // Build a prefix trie (sequences arrive sorted).
         var trie: std.ArrayListUnmanaged(TrieNode) = .empty;
-        try trie.append(self.a, .{ .lo = 0, .hi = 0 }); // root
+        try trie.append(t, .{ .lo = 0, .hi = 0 }); // root
         for (seqs.items) |seq| {
             var node: u32 = 0;
             for (0..seq.len) |k| {
@@ -514,9 +518,9 @@ const Compiler = struct {
                         continue;
                     }
                 }
-                try trie.append(self.a, .{ .lo = seq.lo[k], .hi = seq.hi[k] });
+                try trie.append(t, .{ .lo = seq.lo[k], .hi = seq.hi[k] });
                 const id: u32 = @intCast(trie.items.len - 1);
-                try trie.items[node].children.append(self.a, id);
+                try trie.items[node].children.append(t, id);
                 node = id;
             }
         }
@@ -1138,7 +1142,9 @@ pub const LineDfa = struct {
             root = try p.addNode(.{ .concat = try a.dupe(u32, &.{ pre, body, post }) });
         }
 
-        var c: Compiler = .{ .a = a, .nodes = p.nodes.items, .classes = p.classes.items };
+        var scratch = std.heap.ArenaAllocator.init(gpa);
+        defer scratch.deinit();
+        var c: Compiler = .{ .a = a, .scratch = &scratch, .nodes = p.nodes.items, .classes = p.classes.items };
         const match = c.push(.{ .op = .match }) catch {
             arena.deinit();
             return null;
@@ -1176,19 +1182,26 @@ pub const LineDfa = struct {
         if (info.exact) |e| if (Extractor.better(e, req)) {
             req = e;
         };
+        // Everything searching needs is copied into a compact arena; the
+        // build arena (AST, class tables, literal sets, caches) is freed.
+        var keep = std.heap.ArenaAllocator.init(gpa);
+        errdefer keep.deinit();
+        const k = keep.allocator();
         var prefilter: ?Prefilter = null;
         if (req) |set| {
             if (set.items.len > 0 and !set.hasEmpty() and prefilterCost(set) < 0.9) {
-                if (set.items.len == 1) {
-                    prefilter = .{ .memmem = set.items[0] };
-                } else if (isAsciiCaseClosure(set)) |first| {
-                    const lower = try a.alloc(u8, first.len);
+                const lits = try k.alloc([]const u8, set.items.len);
+                for (set.items, 0..) |lit, i| lits[i] = try k.dupe(u8, lit);
+                if (lits.len == 1) {
+                    prefilter = .{ .memmem = lits[0] };
+                } else if (isAsciiCaseClosure(.{ .items = lits })) |first| {
+                    const lower = try k.alloc(u8, first.len);
                     for (first, 0..) |b, i| lower[i] = std.ascii.toLower(b);
                     prefilter = .{ .memmem_ci = lower };
-                } else if (set.items.len <= 8) {
-                    prefilter = .{ .teddy = .{ .lits = set.items, .plan = simd.prepareSmallLiteralPlan(set.items, false) } };
+                } else if (lits.len <= 8) {
+                    prefilter = .{ .teddy = .{ .lits = lits, .plan = simd.prepareSmallLiteralPlan(lits, false) } };
                 } else {
-                    prefilter = .{ .ac = try aho_corasick.AhoCorasick.compile(a, set.items) };
+                    prefilter = .{ .ac = try aho_corasick.AhoCorasick.compile(k, lits) };
                 }
             }
         }
@@ -1200,14 +1213,15 @@ pub const LineDfa = struct {
         const self = try gpa.create(LineDfa);
         self.* = .{
             .has_bol = has_bol,
-            .insts = c.insts.items,
-            .ranges = c.ranges.items,
+            .insts = try k.dupe(Inst, c.insts.items),
+            .ranges = try k.dupe(ByteRange, c.ranges.items),
             .start = start,
             .classes = classes,
             .stride = stride,
             .prefilter = prefilter,
-            .arena = arena,
+            .arena = keep,
         };
+        arena.deinit();
         return self;
     }
 

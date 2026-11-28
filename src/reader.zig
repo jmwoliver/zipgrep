@@ -222,7 +222,7 @@ pub const StreamingLineReader = struct {
     // searching a mapping. Process and release it in bounded windows so RSS
     // does not grow with multi-gigabyte inputs as an unreclaimed mmap does.
     const MMAP_MIN_SIZE: usize = 1024 * 1024;
-    const MMAP_WINDOW_SIZE: usize = 8 * 1024 * 1024;
+    const MMAP_WINDOW_SIZE: usize = 512 * 1024;
 
     pub const Line = struct {
         content: []const u8,

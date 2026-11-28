@@ -714,6 +714,8 @@ pub const ParallelWalker = struct {
         const buffer_size: usize = if (self.config.files_with_matches) LIST_BUFFER_SIZE else READ_BUFFER_SIZE;
         var stream = try reader.StreamingLineReader.initFileWithBuffer(std.heap.smp_allocator, sys.stdin, false, buffer_size);
         defer stream.deinit();
+        simd.beginSource(true);
+        defer simd.beginSource(false);
         try self.searchStream(&stream, "<stdin>", null);
     }
 
@@ -722,6 +724,8 @@ pub const ParallelWalker = struct {
         const buffer_size: usize = if (self.config.files_with_matches) LIST_BUFFER_SIZE else READ_BUFFER_SIZE;
         var stream = try reader.StreamingLineReader.initWithOptions(std.heap.smp_allocator, path, false, buffer_size);
         defer stream.deinit();
+        simd.beginSource(true);
+        defer simd.beginSource(false);
         try self.searchStream(&stream, path, null);
     }
 
