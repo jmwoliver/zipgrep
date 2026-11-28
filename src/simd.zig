@@ -12,6 +12,33 @@ else
     16;
 
 pub const Vec = @Vector(VECTOR_WIDTH, u8);
+
+/// -log2(p) * 8 of each byte, from a mix of English text and Linux source
+/// (higher = rarer). Used to estimate literal candidate rates.
+pub const byte_cost = [256]u8{
+    178, 178, 178, 178, 178, 178, 178, 178, 178, 48,  40,  178, 178, 178, 178, 178,
+    178, 178, 178, 178, 178, 178, 178, 178, 178, 178, 178, 178, 178, 178, 178, 178,
+    21,  75,  70,  73,  106, 94,  81,  60,  62,  62,  63,  90,  51,  58,  48,  71,
+    56,  60,  62,  66,  68,  68,  69,  71,  68,  70,  69,  56,  86,  67,  67,  70,
+    100, 54,  66,  60,  67,  64,  63,  71,  65,  51,  89,  86,  62,  66,  60,  61,
+    63,  103, 59,  56,  56,  70,  81,  71,  74,  80,  97,  73,  98,  73,  94,  43,
+    125, 33,  49,  41,  40,  31,  45,  47,  42,  35,  77,  56,  39,  46,  37,  35,
+    48,  80,  37,  37,  33,  44,  52,  52,  63,  50,  82,  81,  80,  81,  109, 178,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+    100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100,
+};
+
+/// Estimated probability of `byte` at a haystack position.
+pub fn byteProb(byte: u8) f64 {
+    return std.math.exp2(-@as(f64, @floatFromInt(byte_cost[byte])) / 8.0);
+}
+
 pub const BoolVec = @Vector(VECTOR_WIDTH, bool);
 
 /// Find a single byte using SIMD
@@ -1227,18 +1254,25 @@ pub fn prepareSmallLiteralPlan(patterns: []const []const u8, ignore_case: bool) 
         {
             plan.use_teddy = true;
             plan.teddy_offsets[0..2].* = plan.shared_pair_offsets;
-            var best_third_score: u64 = std.math.maxInt(u64);
+            // The third fingerprint (used adaptively, see TeddyAdapt) is the
+            // offset that most reduces the pair's estimated candidate rate.
+            var best_rate: f64 = std.math.inf(f64);
             for (0..min_pattern_len) |offset| {
                 if (offset == plan.shared_pair_offsets[0] or offset == plan.shared_pair_offsets[1]) continue;
-                var score: u64 = 0;
+                var rate: f64 = 0;
                 for (patterns) |pattern| {
-                    const first_freq = if (ignore_case) ignoreCaseByteFreq(pattern[plan.shared_pair_offsets[0]]) else BYTE_FREQ[pattern[plan.shared_pair_offsets[0]]];
-                    const second_freq = if (ignore_case) ignoreCaseByteFreq(pattern[plan.shared_pair_offsets[1]]) else BYTE_FREQ[pattern[plan.shared_pair_offsets[1]]];
-                    const third_freq = if (ignore_case) ignoreCaseByteFreq(pattern[offset]) else BYTE_FREQ[pattern[offset]];
-                    score += @as(u64, first_freq) * second_freq * third_freq;
+                    var prob: f64 = 1;
+                    for ([_]usize{ plan.shared_pair_offsets[0], plan.shared_pair_offsets[1], offset }) |o| {
+                        const b = pattern[o];
+                        prob *= if (ignore_case and std.ascii.isAlphabetic(b))
+                            byteProb(std.ascii.toLower(b)) + byteProb(std.ascii.toUpper(b))
+                        else
+                            byteProb(b);
+                    }
+                    rate += prob;
                 }
-                if (score < best_third_score) {
-                    best_third_score = score;
+                if (rate < best_rate) {
+                    best_rate = rate;
                     plan.teddy_offsets[2] = offset;
                 }
             }
@@ -1353,6 +1387,20 @@ fn teddyPatternEqual(
     return true;
 }
 
+/// Per-thread choice between two and three Teddy fingerprints. A third
+/// shuffle costs a little on every vector but can remove most candidates of
+/// a pair (kernel macros share prefixes such as `ERR_`, `CFG_`). Static
+/// byte tables mispredict this, so measure the pair's candidate rate.
+const TeddyAdapt = struct {
+    plan: ?*const SmallLiteralPlan = null,
+    scanned: usize = 0,
+    candidates: usize = 0,
+    three: bool = false,
+    decided: bool = false,
+};
+threadlocal var teddy_adapt: TeddyAdapt = .{};
+const TEDDY_TRIAL_BYTES: usize = 2 * 1024 * 1024;
+
 fn findAnyTeddy(
     haystack: []const u8,
     patterns: []const []const u8,
@@ -1361,16 +1409,49 @@ fn findAnyTeddy(
     comptime ignore_case: bool,
     comptime dot_is_wildcard: bool,
 ) ?MultiMatch {
+    // Case-insensitive search always uses three fingerprints.
+    if (ignore_case) return findAnyTeddyKernel(haystack, patterns, start, plan, true, dot_is_wildcard, true, null);
+    const adapt = &teddy_adapt;
+    if (adapt.plan != plan) adapt.* = .{ .plan = plan };
+    if (adapt.decided) {
+        return if (adapt.three)
+            findAnyTeddyKernel(haystack, patterns, start, plan, false, dot_is_wildcard, true, null)
+        else
+            findAnyTeddyKernel(haystack, patterns, start, plan, false, dot_is_wildcard, false, null);
+    }
+    var candidates: usize = 0;
+    const result = findAnyTeddyKernel(haystack, patterns, start, plan, false, dot_is_wildcard, false, &candidates);
+    adapt.scanned += (if (result) |m| m.start else haystack.len) -| start;
+    adapt.candidates += candidates;
+    if (adapt.scanned >= TEDDY_TRIAL_BYTES) {
+        adapt.decided = true;
+        // A third shuffle costs ~0.3-0.5 ns per vector; it pays once a pair
+        // yields more than about one candidate per KiB.
+        adapt.three = adapt.candidates * 1024 > adapt.scanned;
+    }
+    return result;
+}
+
+fn findAnyTeddyKernel(
+    haystack: []const u8,
+    patterns: []const []const u8,
+    start: usize,
+    plan: *const SmallLiteralPlan,
+    comptime ignore_case: bool,
+    comptime dot_is_wildcard: bool,
+    comptime three: bool,
+    candidate_count: ?*usize,
+) ?MultiMatch {
     const MaskType = std.meta.Int(.unsigned, VECTOR_WIDTH);
     const low_nibble: Vec = @splat(0x0f);
     const zero: Vec = @splat(0);
     const first_offset = plan.teddy_offsets[0];
     const second_offset = plan.teddy_offsets[1];
     const third_offset = plan.teddy_offsets[2];
-    const max_offset = if (ignore_case)
-        @max(first_offset, @max(second_offset, third_offset))
-    else
-        @max(first_offset, second_offset);
+    // All three fingerprints are used: a third byte is cheap next to
+    // verifying the extra candidates of a pair (e.g. 20K vs 0.5K per 29 MB
+    // of kernel source for a four-macro alternation).
+    const max_offset = if (three) @max(first_offset, @max(second_offset, third_offset)) else @max(first_offset, second_offset);
     var pos = start;
 
     while (pos + VECTOR_WIDTH + max_offset <= haystack.len) : (pos += VECTOR_WIDTH) {
@@ -1380,13 +1461,14 @@ fn findAnyTeddy(
             shuffleTeddy(plan.teddy_high[0], highNibbles(first, low_nibble));
         const second_members = shuffleTeddy(plan.teddy_low[1], second & low_nibble) &
             shuffleTeddy(plan.teddy_high[1], highNibbles(second, low_nibble));
-        const candidates = if (ignore_case) blk: {
+        const candidates = if (three) blk: {
             const third: Vec = haystack[pos + third_offset ..][0..VECTOR_WIDTH].*;
             const third_members = shuffleTeddy(plan.teddy_low[2], third & low_nibble) &
                 shuffleTeddy(plan.teddy_high[2], highNibbles(third, low_nibble));
             break :blk first_members & second_members & third_members;
         } else first_members & second_members;
         var lanes: MaskType = @bitCast(candidates != zero);
+        if (candidate_count) |cc| cc.* += @popCount(lanes);
         const candidate_bytes: [VECTOR_WIDTH]u8 = @bitCast(candidates);
 
         while (lanes != 0) {
@@ -1415,9 +1497,15 @@ fn findAnyTeddy(
     }
 
     // Scalar tail also handles short haystacks and preserves pattern priority.
+    // Every pattern is at least max_offset + 1 bytes long, so the first
+    // fingerprint byte is a cheap reject before a full comparison.
     while (pos < haystack.len) : (pos += 1) {
         for (patterns, 0..) |pattern, pattern_idx| {
             if (pos + pattern.len > haystack.len) continue;
+            const fp = pattern[first_offset];
+            const hb = haystack[pos + first_offset];
+            const fp_ok = if (dot_is_wildcard and fp == '.') true else if (ignore_case) toLower(fp) == toLower(hb) else fp == hb;
+            if (!fp_ok) continue;
             if (teddyPatternEqual(
                 haystack[pos..][0..pattern.len],
                 pattern,

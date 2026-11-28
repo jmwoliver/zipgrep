@@ -205,7 +205,7 @@ pub const Matcher = struct {
             if (info.branches.len >= 4 and (!ignore_case or info.ascii_only)) {
                 const candidate = simd.prepareSmallLiteralPlan(fixed_patterns[0..info.branches.len], ignore_case);
                 var fingerprints_are_literal = candidate.use_teddy;
-                const fingerprint_count: usize = if (ignore_case) 3 else 2;
+                const fingerprint_count: usize = 3; // findAnyTeddy checks all three offsets
                 for (info.branches) |branch| {
                     for (candidate.teddy_offsets[0..fingerprint_count]) |offset| {
                         if (branch.pattern[offset] == '.') fingerprints_are_literal = false;
