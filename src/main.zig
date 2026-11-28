@@ -497,7 +497,11 @@ fn run(allocator: std.mem.Allocator, config: Config) !bool {
     );
     defer w.deinit();
 
-    try w.walk();
+    // Flush block-buffered output even if some files failed.
+    const walked = w.walk();
+    const flushed = out.finish();
+    try walked;
+    try flushed;
     return out.hasMatches();
 }
 

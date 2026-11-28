@@ -223,6 +223,7 @@ pub const StreamingLineReader = struct {
     // does not grow with multi-gigabyte inputs as an unreclaimed mmap does.
     const MMAP_MIN_SIZE: usize = 1024 * 1024;
     const MMAP_WINDOW_SIZE: usize = 512 * 1024;
+    const MMAP_RELEASE_BATCH: usize = 2 * 1024 * 1024;
 
     pub const Line = struct {
         content: []const u8,
@@ -685,7 +686,9 @@ pub const StreamingLineReader = struct {
         const mapped = self.mapped_data orelse return;
         const page_size = std.heap.pageSize();
         const drop_until = std.mem.alignBackward(usize, self.data_start, page_size);
-        if (drop_until <= self.mapped_advised_until) return;
+        // Windows are small for cache locality; release in larger batches to
+        // keep the madvise count low (RSS stays bounded by MMAP_RELEASE_BATCH).
+        if (drop_until < self.mapped_advised_until + MMAP_RELEASE_BATCH) return;
         const ptr: [*]align(std.heap.page_size_min) u8 = @alignCast(mapped.ptr + self.mapped_advised_until);
         std.posix.madvise(
             ptr,

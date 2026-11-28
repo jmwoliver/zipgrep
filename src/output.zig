@@ -331,6 +331,14 @@ pub const Output = struct {
     direct_buffer: [DIRECT_BUFFER_SIZE]u8,
     direct_len: usize,
     direct_first_written: bool,
+    /// Pipes and files are block buffered (as in ripgrep): per-file results
+    /// are appended here under the mutex instead of one write(2) per file.
+    /// Terminals get each file's output immediately.
+    block_buffered: bool,
+    batch: [BATCH_SIZE]u8,
+    batch_len: usize,
+
+    const BATCH_SIZE = 64 * 1024;
 
     pub fn init(fd: sys.fd_t, config: main.Config) Output {
         const is_tty = sys.isatty(fd);
@@ -363,6 +371,9 @@ pub const Output = struct {
             .direct_buffer = undefined,
             .direct_len = 0,
             .direct_first_written = false,
+            .block_buffered = !is_tty,
+            .batch = undefined,
+            .batch_len = 0,
         };
     }
 
@@ -506,6 +517,31 @@ pub const Output = struct {
         self.direct_len = 0;
     }
 
+    /// Write per-file output; the caller holds the mutex.
+    fn emit(self: *Output, bytes: []const u8) !void {
+        if (!self.block_buffered) return sys.writeAll(self.fd, bytes);
+        if (self.batch_len + bytes.len > self.batch.len) {
+            try self.flushBatchLocked();
+            if (bytes.len > self.batch.len) return sys.writeAll(self.fd, bytes);
+        }
+        @memcpy(self.batch[self.batch_len..][0..bytes.len], bytes);
+        self.batch_len += bytes.len;
+    }
+
+    fn flushBatchLocked(self: *Output) !void {
+        if (self.batch_len == 0) return;
+        const len = self.batch_len;
+        self.batch_len = 0;
+        try sys.writeAll(self.fd, self.batch[0..len]);
+    }
+
+    /// Write any block-buffered output. Call once the search is complete.
+    pub fn finish(self: *Output) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        try self.flushBatchLocked();
+    }
+
     /// Flush a file buffer's contents to output - single lock for entire file
     pub fn flushFileBuffer(self: *Output, file_buf: *FileBuffer) !void {
         if (!file_buf.hasMatches()) return;
@@ -516,14 +552,14 @@ pub const Output = struct {
         // Add separator between files (only in heading mode)
         const grouped = self.use_heading and !self.config.files_with_matches;
         if (grouped and self.needs_separator) {
-            try sys.writeAll(self.fd, "\n");
+            try self.emit("\n");
         }
         if (grouped) {
             self.needs_separator = true;
         }
 
         // Write entire buffer in one go
-        try sys.writeAll(self.fd, file_buf.getBuffer());
+        try self.emit(file_buf.getBuffer());
         self.matched.store(true, .monotonic);
 
         // Update count
@@ -553,7 +589,7 @@ pub const Output = struct {
         } else {
             try writer.print("{s}:{d}\n", .{ file_path, count });
         }
-        try sys.writeAll(self.fd, writer.buffered());
+        try self.emit(writer.buffered());
         _ = self.total_count.fetchAdd(count, .monotonic);
         if (count > 0) self.matched.store(true, .monotonic);
     }
@@ -571,7 +607,7 @@ pub const Output = struct {
             if (!self.config.is_single_source) try writer.print("{s}: ", .{file_path});
             try writer.print("binary file matches (found \"\\0\" byte around offset {d})\n", .{byte_offset});
         }
-        try sys.writeAll(self.fd, writer.buffered());
+        try self.emit(writer.buffered());
         self.matched.store(true, .monotonic);
     }
 
@@ -581,7 +617,7 @@ pub const Output = struct {
 
         var buf: [32]u8 = undefined;
         const count = self.total_count.load(.monotonic);
-        try sys.writeAll(self.fd, try std.fmt.bufPrint(&buf, "{d}\n", .{count}));
+        try self.emit(try std.fmt.bufPrint(&buf, "{d}\n", .{count}));
     }
 
     pub fn hasMatches(self: *const Output) bool {
